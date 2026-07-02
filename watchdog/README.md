@@ -19,26 +19,42 @@ Collect → Evaluate → Notify
 
 No kubectl or kubeconfig required — MCP handles auth via JWT/IAP, hybrid tier uses API key or JWT.
 
-**Evaluate** — All 12 detection scenarios run deterministically via threshold-based rules in `_raw_metrics_fallback` (no LLM required). An optional LLM pass (OpenAI-compatible endpoint) generates a natural-language summary overlaid on the raw findings. If the LLM fails, raw metrics findings still post.
+**Evaluate** — Detection scenarios run deterministically via threshold-based rules in `_raw_metrics_fallback` (no LLM required). Recommendation-mismatch, data-gap, CrashLoopBackOff, unhealthy-deployment, webhook/exporter-failure, config and other detection are permanently **disabled** (see `DISABLED_CATEGORIES` in `config.py`) — they never run and never notify, on any channel.
 
-**Notify** — Buffers findings across a configurable batch window (default: 3 cycles = 15 min) before posting to Slack. Deduplicates within a 30-minute window. Daily summary at 08:00 UTC. App execution failures post to a separate admin Slack channel.
+**Notify** — Each finding category is routed to a destination channel + notification cadence via `config.AlertRoutingConfig` (see [Alert Routing](#alert-routing--notification-cadence) below), instead of one global batch window. Within a route group, findings are deduplicated within a 30-minute cross-window plus an in-buffer dedup before flush. Slack messages show the finding tables only — the LLM natural-language summary and the per-finding "→" guidance lines are intentionally omitted. Daily summary at 08:00 UTC (customer channel, unaffected by routing). App execution failures post to a separate admin Slack channel, also unaffected by routing.
 
 ## Detection Scenarios
 
-| # | Scenario | Signal |
-|---|----------|--------|
-| 1 | OOMKill spiral | Cross-snapshot delta rate ≥3/h, recency gate (last OOM <1h), window-based count (not total restartCount), minimum count ≥2 |
-| 2 | Recommendation/actual mismatch | WOOP intended vs. applied differs >200%, minimum delta gates (1 GiB mem / 2 CPU), skips READ_ONLY/UNMANAGED workloads |
-| 3 | Unschedulable workloads | Pods Pending >15 min with insufficient resource events, resolved to workload name via ownerRef |
-| 4 | Agent down | CAST AI agent pod not Running or `agentSnapshotReceivedAt` >10 min stale |
-| 5 | Data gap / no recommendation | Optimization enabled (MANAGED) but no recommendation for >2 hours, suppressed on cold start |
-| 6 | Memory leak | Memory usage monotonically increasing across 3+ snapshots (>5% growth), filtered against live podList to avoid stale metrics |
-| 7 | Absurd recommendation | WOOP recommends >100 GiB memory or >100 CPU cores, skips READ_ONLY/UNMANAGED |
-| 8 | Agent restart loop | Agent restartCount >3/hour or ExitCode:0 with >5 restarts |
-| 9 | Webhook / exporter failure | WOOP workload errors (deploy failures, recommendation timeouts with 2-snapshot persistence), suppresses stale "not found" entries |
-| 10 | Cascading scaling | Node or pod count spikes >50% in 30 min without matching deployment |
-| 11 | Cluster-level OOM trend | Strictly increasing OOMKilled pod count across 3 consecutive snapshots, minimum threshold ≥5 in latest |
-| 12 | CrashLoopBackOff | Pods in CrashLoopBackOff state with restart details |
+| # | Scenario | Signal | Cadence / Channel |
+|---|----------|--------|--------------------|
+| 1 | OOMKill spiral | Cross-snapshot delta rate ≥5/h, recency gate (last OOM <1h), window-based count (not total restartCount), minimum count ≥2 | Hourly · internal |
+| 2 | ~~Recommendation/actual mismatch~~ | **Disabled** — never evaluated, never notified | — |
+| 3 | Unschedulable workloads | Pods Pending >15 min with insufficient resource events, resolved to workload name via ownerRef | 15 min · customer (unchanged) |
+| 4 | Agent down | CAST AI agent pod not Running or `agentSnapshotReceivedAt` >10 min stale | 15 min · internal |
+| 5 | ~~Data gap / no recommendation~~ | **Disabled** — never evaluated, never notified | — |
+| 6 | Memory leak | Memory usage monotonically increasing across 3+ snapshots (>5% growth), filtered against live podList to avoid stale metrics | Hourly · customer (detection unchanged, cadence now hourly) |
+| 7 | Absurd recommendation | Cap breach: WOOP recommends/applies >100 GiB memory or >100 CPU cores. Ratio/baseline breach: ≥10× AND absolute value also ≥100 GiB. Skips READ_ONLY/UNMANAGED | Hourly · internal |
+| 8 | Agent restart loop | Agent restartCount >3/hour or ExitCode:0 with >5 restarts | 15 min · internal |
+| 9 | ~~Webhook / exporter failure~~ | **Disabled** — never evaluated, never notified | — |
+| 10 | Cascading scaling | Node or pod count spikes >50% in 30 min without matching deployment | 15 min · internal |
+| 11 | Cluster-level OOM trend | Strictly increasing OOMKilled pod count across 3 consecutive snapshots, minimum threshold ≥5 in latest | Hourly · internal (OOMKill category) |
+| 12 | ~~CrashLoopBackOff~~ | **Disabled** — never evaluated, never notified | — |
+| 13 | ~~Unhealthy deployment~~ | **Disabled** — never evaluated, never notified | — |
+
+### Alert Routing & Notification Cadence
+
+Findings route to one of two Slack webhooks with a per-category cadence, configured in `config.AlertRoutingConfig.build_routes()`:
+
+| Group | Categories | Cadence | Channel |
+|-------|-----------|---------|---------|
+| CAST AI Monitor (hourly) | OOMKill, absurd recommendation | 60 min | Internal (`SLACK_INTERNAL_WEBHOOK_URL` → `#cs-gripsecurity-internal-alerts`) |
+| CAST AI Monitor (15-min) | Agent restart, cascading scaling, agent down | 15 min | Internal |
+| Customer Monitor | Unschedulable pods | 15 min (unchanged) | Customer (`SLACK_WEBHOOK_URL`) |
+| Memory leak | Memory leak | 60 min (cadence changed only) | Customer (unchanged) |
+| Default (legacy) | _(no active category — safety-net fallback for future categories)_ | `WATCHDOG_NOTIFY_BATCH_CYCLES` (default 15 min) | Customer |
+| Disabled | Mismatch, data gap, CrashLoop, unhealthy deployment, webhook/exporter failure, config, other | Never evaluated or notified | — |
+
+Each route group buffers and flushes independently — a group only posts once its own cadence has elapsed (`StateManager.should_flush_group`), regardless of other groups' timers. If `SLACK_INTERNAL_WEBHOOK_URL` is unset, internal alerts fall back to the customer webhook (with a warning) rather than being silently dropped. Admin alerts (`notify_app_error`, app execution failures) always bypass routing entirely.
 
 ## Project Structure
 
@@ -49,7 +65,7 @@ watchdog/
 ├── config.py            # All configuration dataclasses and thresholds
 ├── collector.py         # Phase 1: two-tier collection (MCP → Hybrid cascade)
 ├── evaluator.py         # Phase 2: raw-metrics detection + optional LLM summary
-├── notifier.py          # Phase 3: Slack posting with dedup + batch buffering
+├── notifier.py          # Phase 3: Slack posting with per-category routing, cadence + dedup
 ├── state.py             # Rolling window, trend detection, staleness eviction, dedup log
 ├── models.py            # Data models (SnapshotData, Finding, EvaluationResult)
 ├── mcp_client.py        # MCP Streamable HTTP transport (JSON-RPC 2.0)
@@ -104,7 +120,8 @@ pip install -r watchdog/requirements.txt
 | `SNAPSHOT_FALLBACK_ENABLED` | No | Enable hybrid fallback (default: `true`) |
 | `LLM_API_KEY` | No | LLM API key (falls back to `CASTAI_API_KEY`) |
 | `LLM_BASE_URL` | No | OpenAI-compatible endpoint (default: `https://llm.kimchi.dev/openai/v1`) |
-| `SLACK_WEBHOOK_URL` | Yes | Slack incoming webhook (findings channel) |
+| `SLACK_WEBHOOK_URL` | Yes | Slack incoming webhook (customer findings channel) |
+| `SLACK_INTERNAL_WEBHOOK_URL` | No | Slack webhook for internal-only findings (OOMKill, absurd recommendations, agent restarts, cascading scaling) — `#cs-gripsecurity-internal-alerts`. Falls back to `SLACK_WEBHOOK_URL` if unset |
 | `SLACK_ADMIN_WEBHOOK_URL` | No | Slack webhook for app execution failures (admin channel) |
 | `WATCHDOG_CLUSTER_ID` | No | Single cluster UUID |
 | `WATCHDOG_CLUSTER_IDS` | No | Comma-separated cluster UUIDs (multi-cluster) |
@@ -113,8 +130,13 @@ pip install -r watchdog/requirements.txt
 | `WATCHDOG_DRY_RUN` | No | `true` to evaluate without posting to Slack |
 | `WATCHDOG_STATE_FILE` | No | State file path (default: `watchdog_state.json`) |
 | `WATCHDOG_LOG_LEVEL` | No | `DEBUG` / `INFO` / `WARNING` |
-| `WATCHDOG_NOTIFY_BATCH_CYCLES` | No | Buffer findings across N cycles before posting (default: `3` = 15 min) |
-| `SLACK_CHANNEL` | No | Slack channel override |
+| `WATCHDOG_NOTIFY_BATCH_CYCLES` | No | Default cadence (in cycles) for categories NOT explicitly routed below (default: `3` = 15 min) |
+| `WATCHDOG_INTERNAL_HOURLY_CADENCE_MINUTES` | No | Cadence for OOMKill / absurd recommendation (internal channel, default: `60`) |
+| `WATCHDOG_INTERNAL_CADENCE_MINUTES` | No | Cadence for agent restarts / cascading scaling (internal channel, default: `15`) |
+| `WATCHDOG_CUSTOMER_CADENCE_MINUTES` | No | Cadence for unschedulable pods (customer channel, unchanged, default: `15`) |
+| `WATCHDOG_CUSTOMER_MEMORY_LEAK_CADENCE_MINUTES` | No | Cadence for memory leak (customer channel, default: `60`) |
+| `SLACK_CHANNEL` | No | Slack channel override (customer webhook) |
+| `SLACK_INTERNAL_CHANNEL` | No | Slack channel label for the internal webhook (default: `#cs-gripsecurity-internal-alerts`) |
 | `SLACK_DEDUP_MINUTES` | No | Dedup window in minutes (default: `30`) |
 | `CASTAI_API_URL` | No | API base URL (default: `https://api.cast.ai`) |
 
@@ -180,8 +202,10 @@ The watchdog maintains a rolling window of the last 12 snapshots (1 hour) in `wa
 - **Memory leaks** — monotonically increasing memory across 3+ snapshots with >5% growth
 - **Cascading scaling** — node/pod count delta vs. trailing average
 - **Agent restart rate** — restartCount diffs between first and last snapshot in window
-- **Data gap duration** — tracked separately in `data_gap_first_seen`; only escalated to WARNING after 2+ hours, suppressed on cold start
 - **Webhook failure persistence** — recommendation timeouts require 2 consecutive snapshots before alerting
+- **Per-category notification cadence** — `last_group_flush` timestamps track when each (channel, cadence) route group last posted, independent of the rolling snapshot window
+
+> Data gap tracking (`data_gap_first_seen`) is still maintained in state for backward compatibility, but the DATA_GAP finding category is disabled and never generates a notification (see Detection Scenarios above).
 
 Staleness eviction: snapshots older than 2× the rolling window age are automatically evicted to prevent stale data from distorting trends. State file corruption is handled gracefully (reset to empty, log warning). Dedup entries are pruned every cycle (expire after 24 hours).
 
@@ -191,12 +215,12 @@ All 12 detection scenarios run deterministically via `_raw_metrics_fallback` usi
 
 An optional LLM pass (any OpenAI-compatible endpoint) generates a natural-language summary overlaid on the raw findings. The snapshot is compacted before sending — bulk WOOP data (can exceed 10M chars) is stripped to pre-computed findings (~8K chars). If the LLM fails, raw findings still post and an admin alert is sent. Use `--raw-fallback` to skip the LLM entirely.
 
-Findings are enriched with workload metadata: `workload_kind` (Deployment/StatefulSet/DaemonSet) from ownerRef resolution, and `woop_status` (MANAGED/READ_ONLY/UNMANAGED) from the WOOP management map. READ_ONLY and UNMANAGED workloads are skipped for mismatch, absurd recommendation, and data gap checks.
+Findings are enriched with workload metadata: `workload_kind` (Deployment/StatefulSet/DaemonSet) from ownerRef resolution, and `woop_status` (MANAGED/READ_ONLY/UNMANAGED) from the WOOP management map. READ_ONLY and UNMANAGED workloads are skipped for absurd recommendation checks (mismatch and data gap checks are disabled entirely — see below).
 
 ### Verdicts
 
 - **HEALTHY** — No actionable findings. Nothing posted to Slack.
-- **WARNING** — Non-urgent issues detected (e.g. data gap >2h, memory trend, 1-3 agent restarts, recommendation timeout).
+- **WARNING** — Non-urgent issues detected (e.g. memory trend, 1-3 agent restarts, recommendation timeout).
 - **CRITICAL** — Immediate attention needed (e.g. OOMKill spiral, absurd recommendation, agent down).
 
 ## Data Collection Tiers
@@ -205,7 +229,7 @@ Findings are enriched with workload metadata: `workload_kind` (Deployment/Statef
 
 Communicates via Streamable HTTP (JSON-RPC 2.0). Authentication uses JWT + IAP cookie headers. The MCP client in `mcp_client.py` handles session initialization, tool discovery, and tool invocation. Some MCP tools reject `organization_id` — the client selectively omits it for those tools.
 
-MCP tools used: `analyze_snapshot_with_code` (pod/node/agent health), `woop_analyze_with_code` (mismatch/absurd/gap detection), `woop_get_oom_summary`, `woop_get_workload_resource_ratios`, `loki_query` (log signals), `get_cluster_details` (agent heartbeat).
+MCP tools used: `analyze_snapshot_with_code` (pod/node/agent health), `woop_analyze_with_code` (absurd recommendation detection only — mismatch/data-gap detection is disabled), `woop_get_oom_summary`, `woop_get_workload_resource_ratios`, `loki_query` (log signals), `get_cluster_details` (agent heartbeat).
 
 ### Tier 2: Hybrid (fallback)
 

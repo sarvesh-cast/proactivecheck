@@ -23,7 +23,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from .config import WatchdogConfig
+from .config import DISABLED_CATEGORIES, WatchdogConfig
 from .models import (
     EvaluationMetrics,
     EvaluationResult,
@@ -84,7 +84,6 @@ explanation, or <think> tags — output ONLY the JSON object:
 
 CRITICAL (post immediately):
 - Any pod OOMKilled more than {oomkill_critical} times in the last hour
-- Any WOOP recommendation where applied value differs from intended by more than {mismatch_pct}%
 - Any workload with all replicas in CrashLoopBackOff
 - CAST AI agent pod not running
 - Any pod Pending for more than {pending_minutes} minutes
@@ -94,8 +93,6 @@ CRITICAL (post immediately):
 
 WARNING (post, but less urgent):
 - Memory usage trending upward across {leak_snapshots}+ consecutive snapshots without leveling off (potential leak)
-- Workload with optimization enabled but no recommendation for >{data_gap_hours} hours
-- Node running at >{node_mem_pct}% memory utilization
 - Workload autoscaler webhook not responding or exporter pod not Running
 - Any single pod memory usage exceeding {mem_over_request}x its request across 3+ snapshots (potential memory leak)
 
@@ -186,15 +183,12 @@ def build_system_prompt(config: WatchdogConfig) -> str:
         cluster_context=_build_cluster_context(config),
         agent_restart_critical=t.agent_restart_critical_per_hour,
         oomkill_critical=t.oomkill_critical_per_hour,
-        mismatch_pct=t.recommendation_mismatch_pct,
         pending_minutes=t.pending_pod_minutes,
         absurd_mem_gib=t.absurd_memory_gib,
         absurd_cpu=t.absurd_cpu_cores,
         agent_restart_count_critical=t.agent_restart_count_critical,
         node_spike_pct=t.node_count_spike_pct,
         leak_snapshots=t.memory_leak_snapshots,
-        data_gap_hours=t.data_gap_hours,
-        node_mem_pct=t.node_memory_utilization_pct,
         mem_over_request=t.memory_usage_over_request_ratio,
     )
 
@@ -634,18 +628,24 @@ class Evaluator:
                     suggested_action="OOMKill spiral detected — investigate affected workloads immediately",
                 ))
 
-        # ── 2. Recommendation/actual mismatch ────────────────────────
-        for mm in snapshot.recommendation_mismatches:
-            _escalate(Severity.CRITICAL)
-            woop_info = f" [{mm['woop']}]" if mm.get("woop") else ""
-            findings.append(Finding(
-                severity=Severity.CRITICAL,
-                category=FindingCategory.MISMATCH,
-                workload=mm.get("workload", "unknown"),
-                what=f"Recommendation/actual mismatch ({mm.get('diff_pct', '?')}% divergence){woop_info}",
-                evidence=json.dumps(mm),
-                suggested_action="Disable WOOP for this workload and investigate",
-            ))
+        # ── 2. Recommendation/actual mismatch — DISABLED ──────────────
+        # MISMATCH alerts are fully disabled (never evaluated, never Slacked).
+        # The collector no longer populates snapshot.recommendation_mismatches,
+        # but this guard is kept as defense-in-depth (e.g. stale state files,
+        # fixtures) so re-enabling only requires removing FindingCategory.MISMATCH
+        # from DISABLED_CATEGORIES in config.py.
+        if FindingCategory.MISMATCH not in DISABLED_CATEGORIES:
+            for mm in snapshot.recommendation_mismatches:
+                _escalate(Severity.CRITICAL)
+                woop_info = f" [{mm['woop']}]" if mm.get("woop") else ""
+                findings.append(Finding(
+                    severity=Severity.CRITICAL,
+                    category=FindingCategory.MISMATCH,
+                    workload=mm.get("workload", "unknown"),
+                    what=f"Recommendation/actual mismatch ({mm.get('diff_pct', '?')}% divergence){woop_info}",
+                    evidence=json.dumps(mm),
+                    suggested_action="Disable WOOP for this workload and investigate",
+                ))
 
         # ── 3. Unschedulable workloads (>15 min = CRITICAL) ──────────
         m_pending = mature_pending_pods or []
@@ -708,53 +708,58 @@ class Evaluator:
                     suggested_action="Check agent status on offline clusters",
                 ))
 
-        # ── 5. Data gap / no recommendation (>2 hours) ──────────────
-        mgaps = mature_data_gaps or []
-        if mgaps:
-            _escalate(Severity.WARNING)
-            for g in mgaps[:15]:
-                woop_info = f" [{g.get('woop', '')}]" if g.get("woop") else ""
-                age = g.get("age_hours", "?")
-                findings.append(Finding(
-                    severity=Severity.WARNING,
-                    category=FindingCategory.DATA_GAP,
-                    workload=g.get("workload", "unknown"),
-                    what=f"MANAGED{woop_info} — no recommendation for {age}h",
-                    evidence=json.dumps(g),
-                    suggested_action="Check WOOP exporter health; workload not being optimized",
-                ))
-            remaining = len(mgaps) - min(len(mgaps), 15)
-            if remaining > 0:
-                findings.append(Finding(
-                    severity=Severity.INFO,
-                    category=FindingCategory.DATA_GAP,
-                    workload="cluster-level",
-                    what=f"+{remaining} more MANAGED workload(s) with no recommendation for >2 hours",
-                    evidence=json.dumps({"total_mature_data_gaps": len(mgaps)}),
-                    suggested_action="Review all data gaps in console",
-                ))
-        elif snapshot.data_gaps:
-            # Fresh gaps (< 2 hours) — INFO, show per-workload
-            for g in snapshot.data_gaps[:10]:
-                woop_info = f" [{g.get('woop', '')}]" if g.get("woop") else ""
-                findings.append(Finding(
-                    severity=Severity.INFO,
-                    category=FindingCategory.DATA_GAP,
-                    workload=g.get("workload", "unknown"),
-                    what=f"MANAGED{woop_info} — no recommendation (< 2 hours)",
-                    evidence=json.dumps(g),
-                    suggested_action="Monitor — will escalate to WARNING if gap persists beyond 2 hours",
-                ))
-            remaining = len(snapshot.data_gaps) - min(len(snapshot.data_gaps), 10)
-            if remaining > 0:
-                findings.append(Finding(
-                    severity=Severity.INFO,
-                    category=FindingCategory.DATA_GAP,
-                    workload="cluster-level",
-                    what=f"+{remaining} more MANAGED workload(s) with no recommendation (< 2 hours)",
-                    evidence=json.dumps({"total_fresh_data_gaps": len(snapshot.data_gaps)}),
-                    suggested_action="Monitor — will escalate if gap persists",
-                ))
+        # ── 5. Data gap / no recommendation — DISABLED ────────────────
+        # DATA_GAP alerts are fully disabled (never evaluated, never Slacked).
+        # The collector no longer populates snapshot.data_gaps, but this guard
+        # is kept as defense-in-depth; re-enable by removing
+        # FindingCategory.DATA_GAP from DISABLED_CATEGORIES in config.py.
+        if FindingCategory.DATA_GAP not in DISABLED_CATEGORIES:
+            mgaps = mature_data_gaps or []
+            if mgaps:
+                _escalate(Severity.WARNING)
+                for g in mgaps[:15]:
+                    woop_info = f" [{g.get('woop', '')}]" if g.get("woop") else ""
+                    age = g.get("age_hours", "?")
+                    findings.append(Finding(
+                        severity=Severity.WARNING,
+                        category=FindingCategory.DATA_GAP,
+                        workload=g.get("workload", "unknown"),
+                        what=f"MANAGED{woop_info} — no recommendation for {age}h",
+                        evidence=json.dumps(g),
+                        suggested_action="Check WOOP exporter health; workload not being optimized",
+                    ))
+                remaining = len(mgaps) - min(len(mgaps), 15)
+                if remaining > 0:
+                    findings.append(Finding(
+                        severity=Severity.INFO,
+                        category=FindingCategory.DATA_GAP,
+                        workload="cluster-level",
+                        what=f"+{remaining} more MANAGED workload(s) with no recommendation for >2 hours",
+                        evidence=json.dumps({"total_mature_data_gaps": len(mgaps)}),
+                        suggested_action="Review all data gaps in console",
+                    ))
+            elif snapshot.data_gaps:
+                # Fresh gaps (< 2 hours) — INFO, show per-workload
+                for g in snapshot.data_gaps[:10]:
+                    woop_info = f" [{g.get('woop', '')}]" if g.get("woop") else ""
+                    findings.append(Finding(
+                        severity=Severity.INFO,
+                        category=FindingCategory.DATA_GAP,
+                        workload=g.get("workload", "unknown"),
+                        what=f"MANAGED{woop_info} — no recommendation (< 2 hours)",
+                        evidence=json.dumps(g),
+                        suggested_action="Monitor — will escalate to WARNING if gap persists beyond 2 hours",
+                    ))
+                remaining = len(snapshot.data_gaps) - min(len(snapshot.data_gaps), 10)
+                if remaining > 0:
+                    findings.append(Finding(
+                        severity=Severity.INFO,
+                        category=FindingCategory.DATA_GAP,
+                        workload="cluster-level",
+                        what=f"+{remaining} more MANAGED workload(s) with no recommendation (< 2 hours)",
+                        evidence=json.dumps({"total_fresh_data_gaps": len(snapshot.data_gaps)}),
+                        suggested_action="Monitor — will escalate if gap persists",
+                    ))
 
         # ── 6. Memory leak pattern ───────────────────────────────────
         for leak in (memory_leaks or []):
@@ -852,39 +857,42 @@ class Evaluator:
                 suggested_action="Check for unexpected deployment scaling or pod storm",
             ))
 
-        # ── CrashLoop check (per-workload detail) ─────────────────────
-        if snapshot.crashloop_pods_detail:
-            _escalate(Severity.CRITICAL)
-            for cl in snapshot.crashloop_pods_detail[:10]:
+        # ── CrashLoop check (per-workload detail) — DISABLED ──────────
+        # FindingCategory.CRASHLOOP is in DISABLED_CATEGORIES (config.py):
+        # never evaluated, never notified, on any channel.
+        if FindingCategory.CRASHLOOP not in DISABLED_CATEGORIES:
+            if snapshot.crashloop_pods_detail:
+                _escalate(Severity.CRITICAL)
+                for cl in snapshot.crashloop_pods_detail[:10]:
+                    findings.append(Finding(
+                        severity=Severity.CRITICAL,
+                        category=FindingCategory.CRASHLOOP,
+                        workload=f"{cl['namespace']}/{cl.get('workload_name', cl['name'])}",
+                        what=f"Container `{cl.get('container', '?')}` in CrashLoopBackOff (restarts: {cl.get('restart_count', 0)})",
+                        evidence=json.dumps(cl),
+                        suggested_action="Check pod logs and events — all replicas may be down",
+                    ))
+                remaining = snapshot.crashloop_pods - len(snapshot.crashloop_pods_detail[:10])
+                if remaining > 0:
+                    findings.append(Finding(
+                        severity=Severity.INFO,
+                        category=FindingCategory.CRASHLOOP,
+                        workload="cluster-level",
+                        what=f"+{remaining} more pod(s) in CrashLoopBackOff",
+                        evidence=json.dumps({"crashloop_pods": snapshot.crashloop_pods}),
+                        suggested_action="Review all CrashLooping pods in console",
+                    ))
+            elif snapshot.crashloop_pods > 0:
+                # Fallback if detail not available
+                _escalate(Severity.CRITICAL)
                 findings.append(Finding(
                     severity=Severity.CRITICAL,
                     category=FindingCategory.CRASHLOOP,
-                    workload=f"{cl['namespace']}/{cl.get('workload_name', cl['name'])}",
-                    what=f"Container `{cl.get('container', '?')}` in CrashLoopBackOff (restarts: {cl.get('restart_count', 0)})",
-                    evidence=json.dumps(cl),
-                    suggested_action="Check pod logs and events — all replicas may be down",
-                ))
-            remaining = snapshot.crashloop_pods - len(snapshot.crashloop_pods_detail[:10])
-            if remaining > 0:
-                findings.append(Finding(
-                    severity=Severity.INFO,
-                    category=FindingCategory.CRASHLOOP,
                     workload="cluster-level",
-                    what=f"+{remaining} more pod(s) in CrashLoopBackOff",
+                    what=f"{snapshot.crashloop_pods} pod(s) in CrashLoopBackOff",
                     evidence=json.dumps({"crashloop_pods": snapshot.crashloop_pods}),
-                    suggested_action="Review all CrashLooping pods in console",
+                    suggested_action="Investigate CrashLooping pods — all replicas may be down",
                 ))
-        elif snapshot.crashloop_pods > 0:
-            # Fallback if detail not available
-            _escalate(Severity.CRITICAL)
-            findings.append(Finding(
-                severity=Severity.CRITICAL,
-                category=FindingCategory.CRASHLOOP,
-                workload="cluster-level",
-                what=f"{snapshot.crashloop_pods} pod(s) in CrashLoopBackOff",
-                evidence=json.dumps({"crashloop_pods": snapshot.crashloop_pods}),
-                suggested_action="Investigate CrashLooping pods — all replicas may be down",
-            ))
 
         # ── Stale agent heartbeat (from API path) ─────────────────────
         # Only emit if the phase check above didn't already flag this agent.
@@ -908,27 +916,32 @@ class Evaluator:
                     suggested_action="Agent may be down or stuck — check castai-agent pod logs",
                 ))
 
-        # ── STARTUP_FAILURE events (from API path) ───────────────────
-        for sig in snapshot.log_signals:
-            if sig.get("signal") == "startup_failures":
-                for wl_info in sig.get("workloads", [])[:5]:
-                    wl_key = wl_info.get("workload", "unknown")
-                    count = wl_info.get("count", 0)
-                    _escalate(Severity.WARNING)
-                    findings.append(Finding(
-                        severity=Severity.WARNING,
-                        category=FindingCategory.UNHEALTHY_DEPLOYMENT,
-                        workload=wl_key,
-                        what=f"{count} STARTUP_FAILURE event(s) in last hour",
-                        evidence=json.dumps(wl_info),
-                        suggested_action="Container failing to start — check image, resources, and liveness probes",
-                    ))
+        # ── STARTUP_FAILURE events (from API path) — DISABLED ─────────
+        # FindingCategory.UNHEALTHY_DEPLOYMENT is in DISABLED_CATEGORIES
+        # (config.py): never evaluated, never notified.
+        if FindingCategory.UNHEALTHY_DEPLOYMENT not in DISABLED_CATEGORIES:
+            for sig in snapshot.log_signals:
+                if sig.get("signal") == "startup_failures":
+                    for wl_info in sig.get("workloads", [])[:5]:
+                        wl_key = wl_info.get("workload", "unknown")
+                        count = wl_info.get("count", 0)
+                        _escalate(Severity.WARNING)
+                        findings.append(Finding(
+                            severity=Severity.WARNING,
+                            category=FindingCategory.UNHEALTHY_DEPLOYMENT,
+                            workload=wl_key,
+                            what=f"{count} STARTUP_FAILURE event(s) in last hour",
+                            evidence=json.dumps(wl_info),
+                            suggested_action="Container failing to start — check image, resources, and liveness probes",
+                        ))
 
-        # ── WOOP workload errors (webhook/controller failures) ───────
+        # ── WOOP workload errors (webhook/controller failures) — DISABLED ─
+        # FindingCategory.WEBHOOK_FAILURE is in DISABLED_CATEGORIES (config.py):
+        # never evaluated, never notified, on any channel.
         # Build set of workloads that had errors in the previous snapshot
         # so we can require persistence for transient-prone error types.
         _prev_woop_error_wls: set[str] = set()
-        if history:
+        if FindingCategory.WEBHOOK_FAILURE not in DISABLED_CATEGORIES and history:
             prev = history[-1] if isinstance(history, list) else None
             if prev:
                 for prev_sig in (prev.get("log_signals") or []):
@@ -936,7 +949,11 @@ class Evaluator:
                         for pw in prev_sig.get("workloads", []):
                             _prev_woop_error_wls.add(pw.get("workload", ""))
 
-        for sig in snapshot.log_signals:
+        for sig in (
+            snapshot.log_signals
+            if FindingCategory.WEBHOOK_FAILURE not in DISABLED_CATEGORIES
+            else []
+        ):
             if sig.get("signal") == "woop_workload_errors":
                 for wl_err in sig.get("workloads", [])[:5]:
                     wl_key = wl_err.get("workload", "unknown")
@@ -991,8 +1008,14 @@ class Evaluator:
                         suggested_action=action,
                     ))
 
-        # ── Unhealthy deployments (from log_signals) ─────────────────
-        for sig in snapshot.log_signals:
+        # ── Unhealthy deployments (from log_signals) — DISABLED ───────
+        # FindingCategory.UNHEALTHY_DEPLOYMENT is in DISABLED_CATEGORIES
+        # (config.py): never evaluated, never notified.
+        for sig in (
+            snapshot.log_signals
+            if FindingCategory.UNHEALTHY_DEPLOYMENT not in DISABLED_CATEGORIES
+            else []
+        ):
             if sig.get("signal") == "unhealthy_deployments":
                 unhealthy_added = False
                 for dep in sig.get("sample", [])[:5]:

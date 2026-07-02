@@ -52,14 +52,23 @@ Environment variables:
     CASTAI_ORG_ID                       — Organization ID
     LLM_API_KEY                         — LLM API key (falls back to CASTAI_API_KEY)
     LLM_BASE_URL                        — OpenAI-compatible endpoint (default: https://llm.kimchi.dev/openai/v1)
-    SLACK_WEBHOOK_URL                   — Slack incoming webhook (findings channel)
+    SLACK_WEBHOOK_URL                   — Slack incoming webhook (customer findings channel)
+    SLACK_INTERNAL_WEBHOOK_URL          — Slack webhook for internal-only findings
+                                           (OOMKill, absurd recs, agent restarts, cascading scaling)
     SLACK_ADMIN_WEBHOOK_URL             — Slack webhook for app execution failures (admin channel)
     WATCHDOG_CLUSTER_ID                 — Target cluster ID
     WATCHDOG_DRY_RUN=true               — Evaluate but don't post
     WATCHDOG_STATE_FILE                 — Path to state file
     WATCHDOG_LOG_LEVEL                  — Logging level (DEBUG/INFO/WARNING)
     WATCHDOG_MODEL                      — LLM model (default: kimi-k2.6)
-    WATCHDOG_NOTIFY_BATCH_CYCLES=3      — Buffer findings across N cycles before posting (default: 3 = 15 min)
+    WATCHDOG_NOTIFY_BATCH_CYCLES=3      — Default cadence (in cycles) for categories NOT
+                                           explicitly routed below (default: 3 = 15 min)
+
+    Per-category alert routing (see config.AlertRoutingConfig):
+    WATCHDOG_INTERNAL_HOURLY_CADENCE_MINUTES=60  — OOMKill, absurd recommendations (internal)
+    WATCHDOG_INTERNAL_CADENCE_MINUTES=15         — agent restarts, cascading scaling (internal)
+    WATCHDOG_CUSTOMER_CADENCE_MINUTES=15         — unschedulable pods (customer, unchanged)
+    WATCHDOG_CUSTOMER_MEMORY_LEAK_CADENCE_MINUTES=60 — memory leak (customer, cadence changed)
 """
 
 from __future__ import annotations
@@ -293,7 +302,6 @@ class Watchdog:
         )
         self.notifier = Notifier(self.config, self.state)
         self._shutdown = False
-        self._cycle_count = 0  # batch notification counter
 
     async def run_once(self, tier_report: bool = False) -> None:
         """Execute a single collect → evaluate → notify cycle."""
@@ -407,25 +415,12 @@ class Watchdog:
             self.state.save()
             return
 
-        # ── Phase 3: Notify (batch or immediate) ─────────────────
-        batch_cycles = self.config.notify_batch_cycles
+        # ── Phase 3: Notify (per-category routed cadence) ─────────
+        # Each finding category is buffered into its own (channel, cadence)
+        # group (see config.AlertRoutingConfig) and flushed independently
+        # once that group's cadence has elapsed — see notifier.Notifier.process().
         try:
-            if batch_cycles > 1:
-                # Batch mode: buffer findings, flush every N cycles
-                await self.notifier.buffer_findings(result, dry_run=self.config.dry_run)
-                self._cycle_count += 1
-                if self._cycle_count >= batch_cycles:
-                    logger.info("Batch window complete (%d cycles) — flushing", self._cycle_count)
-                    await self.notifier.flush(dry_run=self.config.dry_run)
-                    self._cycle_count = 0
-                else:
-                    logger.info(
-                        "Batch cycle %d/%d — %d findings buffered",
-                        self._cycle_count, batch_cycles, self.notifier.buffer_size,
-                    )
-            else:
-                # Immediate mode (batch_cycles == 1): post every cycle
-                await self.notifier.notify(result, dry_run=self.config.dry_run)
+            await self.notifier.process(result, dry_run=self.config.dry_run)
         except Exception as e:
             logger.error("Notification phase failed: %s", e, exc_info=True)
             # Notify admin about notification failure (ironic but important —
@@ -456,15 +451,13 @@ class Watchdog:
 
         Handles SIGINT/SIGTERM for graceful shutdown.
         """
-        batch = self.config.notify_batch_cycles
-        notify_interval = (batch * self.config.run_interval_seconds) // 60
         logger.info(
-            "Watchdog starting in %s mode | cluster=%s | interval=%ds | notify every %dm (%d cycles)",
+            "Watchdog starting in %s mode | cluster=%s | interval=%ds | "
+            "default notify cadence=%dm (categories not explicitly routed)",
             "DRY-RUN" if self.config.dry_run else "LIVE",
             self.config.cluster.cluster_id,
             self.config.run_interval_seconds,
-            notify_interval,
-            batch,
+            self.notifier.default_cadence_minutes,
         )
 
         # Register signal handlers for graceful shutdown
@@ -750,7 +743,10 @@ class Watchdog:
                 ),
             ],
         )
-        await self.notifier.notify(test_result, dry_run=True)
+        await self.notifier.process(test_result, dry_run=True)
+        # Force an immediate flush regardless of each route group's cadence,
+        # so the test message is printed right away.
+        await self.notifier.flush_all(dry_run=True)
 
     def dump_state(self) -> None:
         """Print the current state file contents."""
@@ -899,10 +895,11 @@ async def _run_multi_cluster(base_config: WatchdogConfig, args) -> None:
             await watchdog.run_once(
                 tier_report=getattr(args, "tier_report", False),
             )
-            # --once: flush any buffered findings before exit
-            if watchdog.notifier.buffer_size > 0:
-                logger.info("--once mode: flushing %d buffered findings before exit", watchdog.notifier.buffer_size)
-                await watchdog.notifier.flush(dry_run=cfg.dry_run)
+            # --once: force-flush all pending route groups before exit,
+            # regardless of their individual cadences
+            if watchdog.notifier.has_pending:
+                logger.info("--once mode: flushing %d buffered finding(s) before exit", watchdog.notifier.buffer_size)
+                await watchdog.notifier.flush_all(dry_run=cfg.dry_run)
                 watchdog.state.save()
         else:
             # Continuous loop — run all clusters each cycle
@@ -913,8 +910,8 @@ async def _run_multi_cluster(base_config: WatchdogConfig, args) -> None:
 async def _run_multi_loop(base_config: WatchdogConfig, clusters: list[dict], args) -> None:
     """Continuous loop that processes all clusters each cycle.
 
-    Persists Watchdog instances across cycles so batch buffers and
-    cycle counters survive between iterations.
+    Persists Watchdog instances across cycles so each notifier's per-category
+    route-group buffers and flush timers survive between iterations.
     """
     shutdown = False
 
@@ -927,14 +924,13 @@ async def _run_multi_loop(base_config: WatchdogConfig, clusters: list[dict], arg
         loop.add_signal_handler(sig, _handle_shutdown)
 
     is_multi = len(clusters) > 1
-    batch = base_config.notify_batch_cycles
-    notify_min = (batch * base_config.run_interval_seconds) // 60
+    default_cadence_min = max(1, (base_config.notify_batch_cycles * base_config.run_interval_seconds) // 60)
     logger.info(
-        "Watchdog starting | %d cluster(s) | interval=%ds | notify every %dm (%d cycles) | %s mode",
+        "Watchdog starting | %d cluster(s) | interval=%ds | "
+        "default notify cadence=%dm (per-category routing overrides apply) | %s mode",
         len(clusters),
         base_config.run_interval_seconds,
-        notify_min,
-        batch,
+        default_cadence_min,
         "DRY-RUN" if base_config.dry_run else "LIVE",
     )
 

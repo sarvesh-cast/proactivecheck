@@ -1,9 +1,16 @@
-"""Principal-level E2E test suite for the batch notification layer.
+"""Principal-level E2E test suite for the per-category alert routing layer.
 
-Tests all flows: accumulation, dedup (within-buffer + cross-window),
-flush success/failure/retry, immediate mode, --once flush, daily summary
-bypass, app error bypass, multi-cluster isolation, verdict escalation,
-and Slack block limits.
+Tests the routed-notification-cadence design added for the "per-alert
+notification cadence" ticket:
+  - disabled categories (MISMATCH, DATA_GAP) never buffered / never Slacked
+  - hourly-internal group (OOMKill, absurd recommendation)
+  - 15-min-internal group (agent restart, cascading scaling)
+  - 15-min-customer group (unschedulable — unchanged)
+  - hourly-customer group (memory leak — cadence changed, channel unchanged)
+  - default/legacy group (categories not explicitly routed) — unchanged cadence
+  - dedup (within-buffer + cross-window), flush failure/retry, --once flush_all,
+    daily summary bypass, app error bypass (admin untouched), multi-cluster
+    isolation, verdict escalation per group, Slack block limits.
 
 Run: python -m watchdog.test_batch_notification
 """
@@ -20,6 +27,7 @@ from unittest.mock import AsyncMock, patch
 # ── Env setup (must come before imports) ──
 os.environ.setdefault("CASTAI_API_KEY", "fake-key")
 os.environ.setdefault("SLACK_WEBHOOK_URL", "https://hooks.slack.com/test")
+os.environ.setdefault("SLACK_INTERNAL_WEBHOOK_URL", "https://hooks.slack.com/internal-test")
 os.environ.setdefault("SLACK_ADMIN_WEBHOOK_URL", "https://hooks.slack.com/admin-test")
 os.environ.setdefault("WATCHDOG_CLUSTER_ID", "test-cluster-id-12345678")
 os.environ.setdefault("WATCHDOG_CLUSTER_NAME", "test-cluster")
@@ -27,14 +35,13 @@ os.environ["WATCHDOG_NOTIFY_BATCH_CYCLES"] = "3"
 os.environ["WATCHDOG_DRY_RUN"] = "true"
 os.environ["WATCHDOG_LOG_LEVEL"] = "ERROR"
 
-from watchdog.config import WatchdogConfig
+from watchdog.config import AlertChannel, DISABLED_CATEGORIES, WatchdogConfig
 from watchdog.models import (
     DedupKey,
     EvaluationResult,
     Finding,
     FindingCategory,
     Severity,
-    SnapshotData,
     Verdict,
 )
 from watchdog.notifier import Notifier
@@ -52,6 +59,7 @@ def _test_state_file() -> str:
     """Return a unique state file path for each test that creates a Watchdog."""
     _test_counter[0] += 1
     return os.path.join(_TEST_STATE_DIR, f"test_state_{_test_counter[0]}.json")
+
 
 PASS_COUNT = 0
 FAIL_COUNT = 0
@@ -100,299 +108,269 @@ def make_result(
 
 def fresh_notifier() -> tuple[Notifier, StateManager]:
     config = WatchdogConfig()
-    state = StateManager(":memory:", 12)
+    state = StateManager(_test_state_file(), 12)
     return Notifier(config, state), state
 
 
 # ═══════════════════════════════════════════════════════════════════
-# TEST 1: Batch accumulation across 3 cycles with mixed findings
+# TEST 1: Disabled categories are never buffered
 # ═══════════════════════════════════════════════════════════════════
-async def test_1_batch_accumulation():
-    print("\n═══ TEST 1: Batch accumulation across 3 cycles ═══")
+async def test_1_disabled_categories_never_buffered():
+    print("\n═══ TEST 1: Disabled categories never buffered ═══")
     n, state = fresh_notifier()
 
-    # Cycle 1: OOMKill on wl-A
-    r1 = make_result(Verdict.WARNING, [make_finding(workload="ns/wl-A")])
-    added = await n.buffer_findings(r1, dry_run=True)
-    check(added == 1, f"Cycle 1: added 1 finding (got {added})")
-    check(n.buffer_size == 1, f"Buffer size == 1 (got {n.buffer_size})")
+    for cat in (
+        FindingCategory.MISMATCH,
+        FindingCategory.DATA_GAP,
+        FindingCategory.CRASHLOOP,
+        FindingCategory.UNHEALTHY_DEPLOYMENT,
+        FindingCategory.WEBHOOK_FAILURE,
+        FindingCategory.CONFIG,
+        FindingCategory.OTHER,
+    ):
+        check(cat in DISABLED_CATEGORIES, f"{cat.value} is in DISABLED_CATEGORIES")
 
-    # Cycle 2: Mismatch on wl-B + Agent restart on wl-C
-    r2 = make_result(
-        Verdict.CRITICAL,
-        [
-            make_finding(Severity.WARNING, FindingCategory.MISMATCH, "ns/wl-B", "Mismatch"),
-            make_finding(Severity.WARNING, FindingCategory.AGENT_RESTART, "castai/agent", "Restart"),
-        ],
-    )
-    added = await n.buffer_findings(r2, dry_run=True)
-    check(added == 2, f"Cycle 2: added 2 new findings (got {added})")
-    check(n.buffer_size == 3, f"Buffer size == 3 (got {n.buffer_size})")
-
-    # Cycle 3: Data gap on wl-D
-    r3 = make_result(Verdict.WARNING, [make_finding(Severity.WARNING, FindingCategory.DATA_GAP, "ns/wl-D")])
-    added = await n.buffer_findings(r3, dry_run=True)
-    check(added == 1, f"Cycle 3: added 1 new finding (got {added})")
-    check(n.buffer_size == 4, f"Buffer size == 4 (got {n.buffer_size})")
-
-    # Flush
-    await n.flush(dry_run=True)
-    check(n.buffer_size == 0, f"Buffer cleared after flush (got {n.buffer_size})")
+    r = make_result(Verdict.CRITICAL, [
+        make_finding(Severity.CRITICAL, FindingCategory.MISMATCH, "ns/wl-mismatch"),
+        make_finding(Severity.WARNING, FindingCategory.DATA_GAP, "ns/wl-gap"),
+        make_finding(Severity.CRITICAL, FindingCategory.CRASHLOOP, "ns/wl-crash"),
+        make_finding(Severity.WARNING, FindingCategory.UNHEALTHY_DEPLOYMENT, "ns/wl-unhealthy"),
+        make_finding(Severity.WARNING, FindingCategory.WEBHOOK_FAILURE, "castai-agent/workload-autoscaler"),
+        make_finding(Severity.WARNING, FindingCategory.CONFIG, "ns/wl-config"),
+        make_finding(Severity.WARNING, FindingCategory.OTHER, "ns/wl-other"),
+    ])
+    await n.process(r, dry_run=True)
+    check(n.buffer_size == 0, f"Disabled-category findings never buffered (got {n.buffer_size})")
 
 
 # ═══════════════════════════════════════════════════════════════════
-# TEST 2: Merged Slack output format after flush
+# TEST 2: Hourly-internal group (OOMKill, absurd recommendation)
 # ═══════════════════════════════════════════════════════════════════
-async def test_2_merged_slack_output():
-    print("\n═══ TEST 2: Merged Slack output format ═══")
+async def test_2_hourly_internal_group():
+    print("\n═══ TEST 2: Hourly-internal group (OOMKill + absurd recommendation) ═══")
     n, state = fresh_notifier()
 
-    # Buffer 3 different categories across 2 cycles
-    await n.buffer_findings(
-        make_result(Verdict.CRITICAL, [
-            make_finding(Severity.CRITICAL, FindingCategory.OOMKILL, "ns/wl-A", "OOMKill spiral"),
-        ]),
-        dry_run=True,
-    )
-    await n.buffer_findings(
-        make_result(Verdict.WARNING, [
-            make_finding(Severity.WARNING, FindingCategory.MISMATCH, "ns/wl-B", "Mismatch detected"),
-            make_finding(Severity.WARNING, FindingCategory.DATA_GAP, "ns/wl-C", "No recommendation"),
-        ]),
-        dry_run=True,
-    )
+    posted = []
+    n._post_to_slack = AsyncMock(side_effect=lambda msg, webhook_url=None: posted.append(webhook_url) or True)
 
-    # Capture the _format_message output
-    msg = n._format_message(
-        n._latest_verdict,
-        n._latest_summary,
-        n._finding_buffer,
-        n._latest_eval_at,
-    )
-    blocks = msg.get("blocks", [])
-    text_fallback = msg.get("text", "")
+    r = make_result(Verdict.CRITICAL, [
+        make_finding(Severity.CRITICAL, FindingCategory.OOMKILL, "ns/wl-oom"),
+        make_finding(Severity.CRITICAL, FindingCategory.ABSURD_RECOMMENDATION, "ns/wl-absurd"),
+    ])
+    # dry_run=False so _post_to_slack (mocked) actually gets called
+    await n.process(r, dry_run=False)
 
-    # Header should show CRITICAL (worst verdict)
-    header = blocks[0] if blocks else {}
-    header_text = header.get("text", {}).get("text", "")
-    check("CRITICAL" in header_text, f"Header shows CRITICAL verdict: '{header_text[:60]}'")
-    check("test-cluster" in header_text, f"Header shows cluster name: '{header_text[:60]}'")
+    check(len(posted) == 1, f"One Slack post made for the hourly-internal group (got {len(posted)})")
+    if posted:
+        check(posted[0] == n.internal_webhook_url, "Posted to the internal webhook")
+    check(n.buffer_size_for(AlertChannel.INTERNAL, 60) == 0, "Hourly-internal buffer cleared after first flush (never-flushed groups flush immediately)")
 
-    # Should have timestamp in header
-    check("2026-06-08" in header_text or "UTC" in header_text, f"Header has full timestamp")
-
-    # Footer should show "Next in 15m"
-    footer_block = blocks[-1] if blocks else {}
-    footer_text = ""
-    if footer_block.get("type") == "context":
-        footer_text = footer_block.get("elements", [{}])[0].get("text", "")
-    check("15m" in footer_text, f"Footer shows 'Next in 15m': '{footer_text}'")
-
-    # All 3 findings should be represented in the blocks
-    all_block_text = json.dumps(blocks)
-    check("oomkill" in all_block_text.lower() or "OOMKill" in all_block_text,
-          "OOMKill finding present in blocks")
-    check(len(blocks) >= 4, f"At least 4 blocks (header + summary + findings + footer), got {len(blocks)}")
-
-    # Fallback text should contain verdict
-    check("CRITICAL" in text_fallback, f"Fallback text has CRITICAL: '{text_fallback[:80]}'")
-
-    await n.flush(dry_run=True)
+    # A second finding right after should NOT flush again (cadence not elapsed)
+    r2 = make_result(Verdict.CRITICAL, [make_finding(Severity.CRITICAL, FindingCategory.OOMKILL, "ns/wl-oom-2")])
+    await n.process(r2, dry_run=False)
+    check(len(posted) == 1, f"Second finding within the hour does NOT flush again (got {len(posted)} posts)")
+    check(n.buffer_size_for(AlertChannel.INTERNAL, 60) == 1, "New finding stays buffered until the hourly cadence elapses")
 
 
 # ═══════════════════════════════════════════════════════════════════
-# TEST 3: Within-buffer dedup
+# TEST 3: 15-min-internal group (agent restart, cascading scaling)
 # ═══════════════════════════════════════════════════════════════════
-async def test_3_within_buffer_dedup():
-    print("\n═══ TEST 3: Within-buffer dedup ═══")
+async def test_3_quarter_hour_internal_group():
+    print("\n═══ TEST 3: 15-min-internal group (agent restart + cascading scaling) ═══")
     n, state = fresh_notifier()
 
-    # Cycle 1: OOMKill on ns/wl-A
+    posted = []
+    n._post_to_slack = AsyncMock(side_effect=lambda msg, webhook_url=None: posted.append(webhook_url) or True)
+
+    r = make_result(Verdict.WARNING, [
+        make_finding(Severity.WARNING, FindingCategory.AGENT_RESTART, "castai-agent/pod-a"),
+        make_finding(Severity.CRITICAL, FindingCategory.CASCADING_SCALING, "cluster-level"),
+    ])
+    await n.process(r, dry_run=False)
+
+    check(len(posted) == 1, f"One Slack post for the 15-min-internal group (got {len(posted)})")
+    if posted:
+        check(posted[0] == n.internal_webhook_url, "Posted to the internal webhook")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# TEST 4: 15-min-customer group (unschedulable) — unchanged channel/cadence
+# ═══════════════════════════════════════════════════════════════════
+async def test_4_customer_unschedulable_unchanged():
+    print("\n═══ TEST 4: Customer channel unchanged for UNSCHEDULABLE ═══")
+    n, state = fresh_notifier()
+
+    posted = []
+    n._post_to_slack = AsyncMock(side_effect=lambda msg, webhook_url=None: posted.append(webhook_url) or True)
+
+    r = make_result(Verdict.CRITICAL, [
+        make_finding(Severity.CRITICAL, FindingCategory.UNSCHEDULABLE, "ns/wl-pending"),
+    ])
+    await n.process(r, dry_run=False)
+
+    check(len(posted) == 1, "One post made for unschedulable pods")
+    if posted:
+        check(posted[0] == n.webhook_url, "Posted to the customer (unchanged) webhook")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# TEST 5: Memory leak stays on customer channel, cadence now hourly
+# ═══════════════════════════════════════════════════════════════════
+async def test_5_memory_leak_customer_hourly():
+    print("\n═══ TEST 5: Memory leak — customer channel, hourly cadence ═══")
+    n, state = fresh_notifier()
+
+    route = n._route_for(FindingCategory.MEMORY_LEAK)
+    check(route.channel == AlertChannel.CUSTOMER, "Memory leak routed to customer channel (detection/channel unchanged)")
+    check(route.cadence_minutes == 60, f"Memory leak cadence is 60 min (got {route.cadence_minutes})")
+
+    posted = []
+    n._post_to_slack = AsyncMock(side_effect=lambda msg, webhook_url=None: posted.append(webhook_url) or True)
+
+    r = make_result(Verdict.WARNING, [
+        make_finding(Severity.WARNING, FindingCategory.MEMORY_LEAK, "ns/wl-leak"),
+    ])
+    await n.process(r, dry_run=False)
+    check(len(posted) == 1, "First memory-leak finding flushes immediately (never flushed before)")
+    if posted:
+        check(posted[0] == n.webhook_url, "Memory leak posted to the customer webhook")
+
+    # Second finding within the hour should NOT flush again
+    r2 = make_result(Verdict.WARNING, [make_finding(Severity.WARNING, FindingCategory.MEMORY_LEAK, "ns/wl-leak-2")])
+    await n.process(r2, dry_run=False)
+    check(len(posted) == 1, f"Second memory-leak finding within the hour buffered, not flushed (got {len(posted)} posts)")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# TEST 6: Agent-down routes to the internal channel
+# ═══════════════════════════════════════════════════════════════════
+async def test_6_agent_routes_internal():
+    print("\n═══ TEST 6: Agent down → internal channel ═══")
+    n, state = fresh_notifier()
+
+    # Default (legacy) infrastructure still exists for any future unrouted category
+    check(n.default_cadence_minutes == 15, f"Default cadence == 15 min (3 cycles × 5 min) (got {n.default_cadence_minutes})")
+
+    agent_route = n._route_for(FindingCategory.AGENT)
+    check(agent_route.channel == AlertChannel.INTERNAL, "Agent down routed to internal channel")
+    check(agent_route.cadence_minutes == 15, f"Agent down cadence == 15 min (got {agent_route.cadence_minutes})")
+
+    posted = []
+    n._post_to_slack = AsyncMock(side_effect=lambda msg, webhook_url=None: posted.append(webhook_url) or True)
+
+    r = make_result(Verdict.CRITICAL, [
+        make_finding(Severity.CRITICAL, FindingCategory.AGENT, "castai-agent/castai-agent"),
+    ])
+    await n.process(r, dry_run=False)
+    check(len(posted) == 1, "Agent-down flushes to one internal-channel post")
+    if posted:
+        check(posted[0] == n.internal_webhook_url, "Posted to the internal webhook")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# TEST 7: Admin alerts (notify_app_error) are completely untouched
+# ═══════════════════════════════════════════════════════════════════
+async def test_7_admin_alerts_untouched():
+    print("\n═══ TEST 7: Admin alerts bypass all routing/buffering ═══")
+    n, state = fresh_notifier()
+
+    admin_posted = []
+    n._post_to_admin_slack = AsyncMock(side_effect=lambda msg: admin_posted.append(True) or True)
+
+    await n.notify_app_error(
+        "collector", "Test error",
+        cluster_id="test-12345678",
+        cluster_name="test-cluster",
+        context="Test context",
+        dry_run=False,
+    )
+
+    check(len(admin_posted) == 1, "Admin alert posted immediately")
+    check(n.buffer_size == 0, "Admin alert never touches any route-group buffer")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# TEST 8: Within-buffer + cross-window dedup (per group)
+# ═══════════════════════════════════════════════════════════════════
+async def test_8_dedup_within_and_across_windows():
+    print("\n═══ TEST 8: Within-buffer + cross-window dedup ═══")
+    n, state = fresh_notifier()
+    n._post_to_slack = AsyncMock(return_value=True)
+
+    # Same OOMKill finding twice in one cycle-equivalent batch → within-buffer dedup
     r1 = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-A")])
-    await n.buffer_findings(r1, dry_run=True)
-    check(n.buffer_size == 1, "Cycle 1: buffered 1")
+    r1b = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-A")])
+    n._buffer_result(r1)
+    n._buffer_result(r1b)
+    check(n.buffer_size_for(AlertChannel.INTERNAL, 60) == 1, "Within-buffer dedup collapsed duplicate OOMKill on same workload")
 
-    # Cycle 2: Same OOMKill on ns/wl-A again
+    await n._flush_due_groups(dry_run=False)
+    check(n.buffer_size == 0, "Flushed after buffering")
+
+    # Same finding again — should be cross-window deduped (dedup window 30 min)
     r2 = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-A")])
-    added = await n.buffer_findings(r2, dry_run=True)
-    check(added == 0, f"Cycle 2: same workload deduped, added 0 (got {added})")
-    check(n.buffer_size == 1, f"Buffer still 1 (got {n.buffer_size})")
+    n._buffer_result(r2)
+    check(n.buffer_size == 0, "Cross-window dedup rejects the same finding shortly after")
 
-    # Cycle 3: Same category different workload → should add
-    r3 = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-Z")])
-    added = await n.buffer_findings(r3, dry_run=True)
-    check(added == 1, f"Cycle 3: different workload added (got {added})")
-    check(n.buffer_size == 2, f"Buffer now 2 (got {n.buffer_size})")
-
-    await n.flush(dry_run=True)
-
-
-# ═══════════════════════════════════════════════════════════════════
-# TEST 4: Cross-window dedup
-# ═══════════════════════════════════════════════════════════════════
-async def test_4_cross_window_dedup():
-    print("\n═══ TEST 4: Cross-window dedup ═══")
-    n, state = fresh_notifier()
-
-    # Window 1: buffer + flush OOMKill on wl-A
-    r1 = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-A")])
-    await n.buffer_findings(r1, dry_run=True)
-    await n.flush(dry_run=True)  # records dedup key
-
-    # Window 2: same finding should be rejected by state dedup
-    r2 = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-A")])
-    added = await n.buffer_findings(r2, dry_run=True)
-    check(added == 0, f"Cross-window: same finding rejected (got {added})")
-    check(n.buffer_size == 0, f"Buffer empty (got {n.buffer_size})")
-
-    # But a different workload should pass
+    # A different workload should pass
     r3 = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-NEW")])
-    added = await n.buffer_findings(r3, dry_run=True)
-    check(added == 1, f"New workload passes cross-window check (got {added})")
-
-    await n.flush(dry_run=True)
+    n._buffer_result(r3)
+    check(n.buffer_size == 1, "Different workload passes cross-window dedup")
 
 
 # ═══════════════════════════════════════════════════════════════════
-# TEST 5: Flush failure → buffer preserved → retry succeeds
+# TEST 9: Flush failure preserves buffer + dedup keys; retry succeeds
 # ═══════════════════════════════════════════════════════════════════
-async def test_5_flush_failure_retry():
-    print("\n═══ TEST 5: Flush failure → preserve → retry ═══")
+async def test_9_flush_failure_retry():
+    print("\n═══ TEST 9: Flush failure → preserve → retry ═══")
     n, state = fresh_notifier()
 
-    r = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-RETRY")])
-    await n.buffer_findings(r, dry_run=False)  # not dry_run!
-    check(n.buffer_size == 1, "Buffered 1 finding")
-
-    # Fail the flush
     n._post_to_slack = AsyncMock(return_value=False)
-    await n.flush(dry_run=False)
-    check(n.buffer_size == 1, f"Buffer PRESERVED on failure (got {n.buffer_size})")
+    r = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-RETRY")])
+    await n.process(r, dry_run=False)
 
-    # Verify key NOT in dedup log
+    check(n.buffer_size == 1, "Buffer PRESERVED on failed flush")
     key = DedupKey(category="oomkill", workload="ns/wl-RETRY")
     check(state.should_notify(key, 30), "Dedup key NOT recorded after failed flush")
 
-    # Retry with success
+    # Retry with success — should flush immediately since group never
+    # successfully flushed before (should_flush_group still True)
     n._post_to_slack = AsyncMock(return_value=True)
-    await n.flush(dry_run=False)
-    check(n.buffer_size == 0, f"Buffer CLEARED on success (got {n.buffer_size})")
+    await n._flush_due_groups(dry_run=False)
+    check(n.buffer_size == 0, "Buffer CLEARED after successful retry")
     check(not state.should_notify(key, 30), "Dedup key recorded after successful flush")
 
 
 # ═══════════════════════════════════════════════════════════════════
-# TEST 6: batch_cycles=1 → immediate notify() path
+# TEST 10: --once mode force-flushes all pending groups via flush_all()
 # ═══════════════════════════════════════════════════════════════════
-async def test_6_immediate_mode():
-    print("\n═══ TEST 6: batch_cycles=1 → immediate notify() ═══")
-    from watchdog.main import Watchdog
-
-    os.environ["WATCHDOG_NOTIFY_BATCH_CYCLES"] = "1"
-    os.environ["WATCHDOG_STATE_FILE"] = _test_state_file()
-    config = WatchdogConfig()
-    check(config.notify_batch_cycles == 1, f"Config batch_cycles == 1 (got {config.notify_batch_cycles})")
-
-    w = Watchdog(config)
-    notify_called = []
-    buffer_called = []
-
-    orig_notify = w.notifier.notify
-    orig_buffer = w.notifier.buffer_findings
-
-    async def track_notify(result, dry_run=False):
-        notify_called.append(True)
-        return await orig_notify(result, dry_run=dry_run)
-
-    async def track_buffer(result, dry_run=False):
-        buffer_called.append(True)
-        return await orig_buffer(result, dry_run=dry_run)
-
-    w.notifier.notify = track_notify
-    w.notifier.buffer_findings = track_buffer
-
-    w.collector.collect = AsyncMock(return_value=SnapshotData(
-        cluster_id="test", timestamp="2026-06-08T12:00:00Z",
-        total_pods=10, running_pods=10, pending_pods=0, crashloop_pods=0,
-        node_count=2, agent_restarts_last_hour=0,
-    ))
-    w.evaluator.evaluate = AsyncMock(return_value=make_result(
-        Verdict.WARNING, [make_finding(workload="ns/wl-immed")]
-    ))
-
-    await w.run_once()
-    check(len(notify_called) == 1, f"notify() called once (got {len(notify_called)})")
-    check(len(buffer_called) == 0, f"buffer_findings() NOT called (got {len(buffer_called)})")
-    check(w._cycle_count == 0, f"Cycle count stays 0 in immediate mode (got {w._cycle_count})")
-
-    # Restore
-    os.environ["WATCHDOG_NOTIFY_BATCH_CYCLES"] = "3"
-
-
-# ═══════════════════════════════════════════════════════════════════
-# TEST 7: --once mode flushes buffer before exit
-# ═══════════════════════════════════════════════════════════════════
-async def test_7_once_mode_flush():
-    print("\n═══ TEST 7: --once mode flushes buffer ═══")
-    from watchdog.main import Watchdog
-
-    os.environ["WATCHDOG_NOTIFY_BATCH_CYCLES"] = "3"
-    os.environ["WATCHDOG_STATE_FILE"] = _test_state_file()
-    config = WatchdogConfig()
-    w = Watchdog(config)
-
-    w.collector.collect = AsyncMock(return_value=SnapshotData(
-        cluster_id="test", timestamp="2026-06-08T12:00:00Z",
-        total_pods=10, running_pods=10, pending_pods=0, crashloop_pods=0,
-        node_count=2, agent_restarts_last_hour=0,
-    ))
-    w.evaluator.evaluate = AsyncMock(return_value=make_result(
-        Verdict.WARNING, [make_finding(workload="ns/wl-once")]
-    ))
-
-    # run_once only does 1 cycle — buffer should have 1 finding
-    await w.run_once()
-    check(w._cycle_count == 1, f"After run_once: cycle=1 (got {w._cycle_count})")
-    check(w.notifier.buffer_size == 1, f"Buffer has 1 finding (got {w.notifier.buffer_size})")
-
-    # Simulate --once: flush before exit
-    if w.notifier.buffer_size > 0:
-        await w.notifier.flush(dry_run=True)
-        w.state.save()
-    check(w.notifier.buffer_size == 0, f"Buffer flushed before exit (got {w.notifier.buffer_size})")
-
-
-# ═══════════════════════════════════════════════════════════════════
-# TEST 8: 3 HEALTHY cycles → empty flush
-# ═══════════════════════════════════════════════════════════════════
-async def test_8_healthy_only():
-    print("\n═══ TEST 8: 3 HEALTHY cycles → empty flush ═══")
+async def test_10_flush_all_forces_pending_groups():
+    print("\n═══ TEST 10: flush_all() force-flushes regardless of cadence ═══")
     n, state = fresh_notifier()
+    n._post_to_slack = AsyncMock(return_value=True)
 
-    post_count = []
-    orig_post = n._post_to_slack
+    # Flush once so the group's cadence timer is fresh (not due again soon)
+    r1 = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-A")])
+    await n.process(r1, dry_run=False)
+    check(n.buffer_size == 0, "First flush succeeds immediately (never flushed before)")
 
-    async def track_post(msg):
-        post_count.append(True)
-        return True
+    # New finding on a different workload — buffered but not due (cadence=60m)
+    r2 = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-B")])
+    n._buffer_result(r2)
+    check(n.has_pending, "Group has pending findings")
+    await n._flush_due_groups(dry_run=False)
+    check(n.has_pending, "Normal due-check does NOT flush before cadence elapses")
 
-    n._post_to_slack = track_post
-
-    for i in range(3):
-        r = make_result(Verdict.HEALTHY, [])
-        await n.buffer_findings(r, dry_run=False)
-
-    check(n.buffer_size == 0, f"Nothing buffered (got {n.buffer_size})")
-
-    await n.flush(dry_run=False)
-    check(len(post_count) == 0, f"No Slack POST made (got {len(post_count)})")
-    check(n._latest_verdict == Verdict.HEALTHY, f"Verdict reset to HEALTHY")
+    # flush_all() should force it through regardless
+    await n.flush_all(dry_run=False)
+    check(not n.has_pending, "flush_all() force-flushed the pending group")
 
 
 # ═══════════════════════════════════════════════════════════════════
-# TEST 9: Daily summary bypasses buffer
+# TEST 11: Daily summary bypasses all routing/buffering
 # ═══════════════════════════════════════════════════════════════════
-async def test_9_daily_summary_bypass():
-    print("\n═══ TEST 9: Daily summary bypasses buffer ═══")
+async def test_11_daily_summary_bypass():
+    print("\n═══ TEST 11: Daily summary bypasses routing ═══")
     n, state = fresh_notifier()
 
     daily_posted = []
@@ -402,53 +380,26 @@ async def test_9_daily_summary_bypass():
 
     n._post_daily_summary = track_daily
 
-    # Patch datetime so it's 08:00 UTC
     fake_now = datetime(2026, 6, 8, 8, 2, tzinfo=timezone.utc)
     with patch("watchdog.notifier.datetime") as mock_dt:
         mock_dt.now.return_value = fake_now
         mock_dt.fromisoformat = datetime.fromisoformat
         mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
-        # Force should_post_daily_summary to return True
-        state._state["last_daily_summary"] = ""
 
         r = make_result(Verdict.HEALTHY, [])
-        await n.buffer_findings(r, dry_run=True)
+        await n.process(r, dry_run=True)
 
     check(len(daily_posted) == 1, f"Daily summary fired immediately (got {len(daily_posted)} calls)")
     check(n.buffer_size == 0, "Buffer still empty (daily summary doesn't add findings)")
 
 
 # ═══════════════════════════════════════════════════════════════════
-# TEST 10: App error alerts bypass buffer
+# TEST 12: Multi-cluster / multi-notifier isolation
 # ═══════════════════════════════════════════════════════════════════
-async def test_10_app_error_bypass():
-    print("\n═══ TEST 10: App error alerts bypass buffer ═══")
-    n, state = fresh_notifier()
-
-    admin_posted = []
-    n._post_to_admin_slack = AsyncMock(return_value=True)
-
-    # App error should post immediately, not go through buffer
-    await n.notify_app_error(
-        "collector", "Test error",
-        cluster_id="test-12345678",
-        cluster_name="test-cluster",
-        context="Test context",
-        dry_run=True,  # dry_run logs instead of posting
-    )
-
-    # The buffer should be untouched
-    check(n.buffer_size == 0, "App error didn't touch the finding buffer")
-
-
-# ═══════════════════════════════════════════════════════════════════
-# TEST 11: Multi-cluster batch isolation
-# ═══════════════════════════════════════════════════════════════════
-async def test_11_multi_cluster_isolation():
-    print("\n═══ TEST 11: Multi-cluster batch isolation ═══")
+async def test_12_multi_cluster_isolation():
+    print("\n═══ TEST 12: Multi-cluster notifier isolation ═══")
     from watchdog.main import Watchdog, _config_for_cluster
 
-    os.environ["WATCHDOG_NOTIFY_BATCH_CYCLES"] = "3"
     os.environ["WATCHDOG_STATE_FILE"] = _test_state_file()
     base = WatchdogConfig()
     cfg_a = _config_for_cluster(base, "aaaa-1111-aaaa", "cluster-A")
@@ -456,119 +407,99 @@ async def test_11_multi_cluster_isolation():
 
     w_a = Watchdog(cfg_a)
     w_b = Watchdog(cfg_b)
+    w_a.notifier._post_to_slack = AsyncMock(return_value=True)
+    w_b.notifier._post_to_slack = AsyncMock(return_value=True)
 
-    # Buffer a finding in cluster A
     r_a = make_result(Verdict.CRITICAL, [make_finding(workload="ns/wl-A-only")])
-    await w_a.notifier.buffer_findings(r_a, dry_run=True)
+    r_b = make_result(Verdict.WARNING, [make_finding(Severity.WARNING, FindingCategory.AGENT_RESTART, "ns/wl-B-only")])
 
-    # Buffer a different finding in cluster B
-    r_b = make_result(Verdict.WARNING, [make_finding(Severity.WARNING, FindingCategory.DATA_GAP, "ns/wl-B-only")])
-    await w_b.notifier.buffer_findings(r_b, dry_run=True)
+    w_a.notifier._buffer_result(r_a)
+    w_b.notifier._buffer_result(r_b)
 
     check(w_a.notifier.buffer_size == 1, f"Cluster A buffer == 1 (got {w_a.notifier.buffer_size})")
     check(w_b.notifier.buffer_size == 1, f"Cluster B buffer == 1 (got {w_b.notifier.buffer_size})")
 
-    # Flush A — should not affect B
-    await w_a.notifier.flush(dry_run=True)
+    await w_a.notifier.flush_all(dry_run=False)
     check(w_a.notifier.buffer_size == 0, "Cluster A flushed")
     check(w_b.notifier.buffer_size == 1, f"Cluster B UNAFFECTED (got {w_b.notifier.buffer_size})")
 
-    # Cycle counters are independent
-    w_a._cycle_count = 2
-    w_b._cycle_count = 1
-    check(w_a._cycle_count != w_b._cycle_count, "Cycle counters are independent")
-
-    await w_b.notifier.flush(dry_run=True)
+    await w_b.notifier.flush_all(dry_run=False)
 
 
 # ═══════════════════════════════════════════════════════════════════
-# TEST 12: Verdict escalation across batch window
+# TEST 13: Verdict escalation is tracked per route group
 # ═══════════════════════════════════════════════════════════════════
-async def test_12_verdict_escalation():
-    print("\n═══ TEST 12: Verdict escalation ═══")
+async def test_13_verdict_escalation_per_group():
+    print("\n═══ TEST 13: Verdict escalation tracked per group ═══")
     n, state = fresh_notifier()
 
-    # Cycle 1: WARNING
-    r1 = make_result(Verdict.WARNING, [make_finding(Severity.WARNING, workload="ns/wl-1")])
-    await n.buffer_findings(r1, dry_run=True)
-    check(n._latest_verdict == Verdict.WARNING, "After C1: WARNING")
+    # Internal-hourly group: WARNING then CRITICAL
+    n._buffer_result(make_result(Verdict.WARNING, [make_finding(Severity.WARNING, FindingCategory.OOMKILL, "ns/wl-1")]))
+    check(n._group_verdict["internal:60"] == Verdict.WARNING, "After first: WARNING")
 
-    # Cycle 2: CRITICAL
-    r2 = make_result(Verdict.CRITICAL, [make_finding(Severity.CRITICAL, workload="ns/wl-2")])
-    await n.buffer_findings(r2, dry_run=True)
-    check(n._latest_verdict == Verdict.CRITICAL, "After C2: CRITICAL (escalated)")
+    n._buffer_result(make_result(Verdict.CRITICAL, [make_finding(Severity.CRITICAL, FindingCategory.OOMKILL, "ns/wl-2")]))
+    check(n._group_verdict["internal:60"] == Verdict.CRITICAL, "After second: CRITICAL (escalated)")
 
-    # Cycle 3: HEALTHY — verdict should stay CRITICAL
-    r3 = make_result(Verdict.HEALTHY, [])
-    await n.buffer_findings(r3, dry_run=True)
-    check(n._latest_verdict == Verdict.CRITICAL, "After C3 HEALTHY: still CRITICAL")
+    # A separate group (customer/15) should be unaffected
+    n._buffer_result(make_result(Verdict.WARNING, [make_finding(Severity.WARNING, FindingCategory.UNSCHEDULABLE, "ns/wl-3")]))
+    check(n._group_verdict.get("customer:15") == Verdict.WARNING, "Customer group tracked independently of internal group")
 
-    # After flush, reset to HEALTHY
-    await n.flush(dry_run=True)
-    check(n._latest_verdict == Verdict.HEALTHY, "After flush: reset to HEALTHY")
+    n._post_to_slack = AsyncMock(return_value=True)
+    await n.flush_all(dry_run=False)
 
 
 # ═══════════════════════════════════════════════════════════════════
-# TEST 13: Slack block count under limit with large buffer
+# TEST 14: Slack block count under limit with a large buffer
 # ═══════════════════════════════════════════════════════════════════
-async def test_13_slack_block_limits():
-    print("\n═══ TEST 13: Slack block count under 50 ═══")
+async def test_14_slack_block_limits():
+    print("\n═══ TEST 14: Slack block count under 50 ═══")
     n, state = fresh_notifier()
 
-    # Buffer 20 unique findings across multiple categories
-    categories = [
-        FindingCategory.OOMKILL, FindingCategory.MISMATCH,
-        FindingCategory.CRASHLOOP, FindingCategory.UNSCHEDULABLE,
-        FindingCategory.AGENT_RESTART, FindingCategory.DATA_GAP,
-        FindingCategory.MEMORY_LEAK, FindingCategory.WEBHOOK_FAILURE,
+    findings = [
+        make_finding(Severity.CRITICAL if i < 10 else Severity.WARNING,
+                     FindingCategory.OOMKILL, f"ns-{i}/wl-{i}", f"Finding #{i}")
+        for i in range(20)
     ]
-    for i in range(20):
-        cat = categories[i % len(categories)]
-        sev = Severity.CRITICAL if i < 10 else Severity.WARNING
-        f = make_finding(sev, cat, f"ns-{i}/wl-{i}", f"Finding #{i}")
-        r = make_result(Verdict.CRITICAL if sev == Severity.CRITICAL else Verdict.WARNING, [f])
-        await n.buffer_findings(r, dry_run=True)
+    r = make_result(Verdict.CRITICAL, findings)
+    n._buffer_result(r)
+    check(n.buffer_size_for(AlertChannel.INTERNAL, 60) == 20, f"Buffered 20 findings (got {n.buffer_size_for(AlertChannel.INTERNAL, 60)})")
 
-    check(n.buffer_size == 20, f"Buffered 20 findings (got {n.buffer_size})")
-
-    # Generate the Slack message
     msg = n._format_message(
-        n._latest_verdict,
-        n._latest_summary,
-        n._finding_buffer,
-        n._latest_eval_at,
+        n._group_verdict["internal:60"],
+        n._group_summary["internal:60"],
+        n._buffers["internal:60"],
+        n._group_eval_at["internal:60"],
+        cadence_minutes=60,
     )
     blocks = msg.get("blocks", [])
     check(len(blocks) <= 50, f"Block count <= 50 (got {len(blocks)})")
 
-    # Verify total text size is reasonable
-    total_chars = sum(
-        len(json.dumps(b.get("text", {})))
-        for b in blocks
-        if isinstance(b.get("text"), dict)
-    )
-    check(total_chars < 50_000, f"Total text chars reasonable ({total_chars})")
+    footer_block = blocks[-1] if blocks else {}
+    footer_text = footer_block.get("elements", [{}])[0].get("text", "") if footer_block.get("type") == "context" else ""
+    check("60m" in footer_text, f"Footer shows hourly cadence 'Next in 60m': '{footer_text}'")
 
-    await n.flush(dry_run=True)
+    n._post_to_slack = AsyncMock(return_value=True)
+    await n.flush_all(dry_run=False)
 
 
 # ═══════════════════════════════════════════════════════════════════
 # RUNNER
 # ═══════════════════════════════════════════════════════════════════
 async def main():
-    await test_1_batch_accumulation()
-    await test_2_merged_slack_output()
-    await test_3_within_buffer_dedup()
-    await test_4_cross_window_dedup()
-    await test_5_flush_failure_retry()
-    await test_6_immediate_mode()
-    await test_7_once_mode_flush()
-    await test_8_healthy_only()
-    await test_9_daily_summary_bypass()
-    await test_10_app_error_bypass()
-    await test_11_multi_cluster_isolation()
-    await test_12_verdict_escalation()
-    await test_13_slack_block_limits()
+    await test_1_disabled_categories_never_buffered()
+    await test_2_hourly_internal_group()
+    await test_3_quarter_hour_internal_group()
+    await test_4_customer_unschedulable_unchanged()
+    await test_5_memory_leak_customer_hourly()
+    await test_6_agent_routes_internal()
+    await test_7_admin_alerts_untouched()
+    await test_8_dedup_within_and_across_windows()
+    await test_9_flush_failure_retry()
+    await test_10_flush_all_forces_pending_groups()
+    await test_11_daily_summary_bypass()
+    await test_12_multi_cluster_isolation()
+    await test_13_verdict_escalation_per_group()
+    await test_14_slack_block_limits()
 
     print("\n" + "=" * 60)
     print(f"  RESULTS: {PASS_COUNT} passed, {FAIL_COUNT} failed")

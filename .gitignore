@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+watchdog/.env
 
 # Python
 __pycache__/

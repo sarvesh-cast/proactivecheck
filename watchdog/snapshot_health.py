@@ -356,11 +356,14 @@ def analyze_recommendations(
 
     Returns: {"mismatches": [...], "absurd": [...], "data_gaps": [...],
               "summary": {...}, "rec_lookup": {...}}
+
+    NOTE: mismatch and data_gap detection are DISABLED (see
+    config.DISABLED_CATEGORIES) — "mismatches" and "data_gaps" are always
+    empty lists, kept for schema compatibility with the collector/evaluator.
     """
     mismatches: list[dict] = []
     absurd: list[dict] = []
     data_gaps: list[dict] = []
-    data_gap_seen: set[str] = set()
     rec_lookup: dict[str, dict] = {}
     summary = {"managed": 0, "read_only": 0, "undefined": 0, "total": 0}
 
@@ -379,8 +382,6 @@ def analyze_recommendations(
     for wl_key, wl_info in woop_mgmt_map.items():
         mgmt = wl_info.get("mgmt", "UNDEFINED")
         apply_type = wl_info.get("apply_type", "")
-        pod_count = wl_info.get("pod_count", 0)
-        rec_status = wl_info.get("rec_status", "")
         wl_kind = wl_info.get("kind", "")
         wl_name = wl_key.split("/", 1)[1] if "/" in wl_key else wl_key
 
@@ -418,17 +419,9 @@ def analyze_recommendations(
 
         has_rec = has_gcs_rec or has_api_rec
 
-        # Data gap: MANAGED, no recommendation, has running pods
+        # DISABLED: data-gap alerting removed — no recommendation to
+        # analyze further for these workloads anyway.
         if mgmt == "MANAGED" and not has_rec:
-            if pod_count > 0 and wl_key not in data_gap_seen:
-                if rec_status not in ("STATUS_APPLIED", "STATUS_WAITING"):
-                    data_gap_seen.add(wl_key)
-                    data_gaps.append({
-                        "workload": wl_key, "woop": woop_tag,
-                        "kind": wl_kind, "pod_count": pod_count,
-                        "rec_status": rec_status or "NONE",
-                        "reason": "No active recommendation",
-                    })
             continue
 
         # Only MANAGED workloads for mismatch/absurd
@@ -520,8 +513,15 @@ def analyze_recommendations(
                     "reason": f"Applied {fmt_mem(act_mem_gib)} (rec {fmt_mem(rec_mem_gib)})",
                 })
 
-            # Ratio breach: rec >= 10x actual (memory)
-            if act_mem_gib > 0 and rec_mem_gib >= act_mem_gib * thresholds.outlier_median_ratio:
+            # Ratio breach: rec >= 10x actual (memory) AND absolutely large
+            # (rec >= absurd_memory_gib). The absolute-size gate suppresses
+            # high-ratio-but-small recommendations; absolute cap breaches above
+            # are unchanged.
+            if (
+                act_mem_gib > 0
+                and rec_mem_gib >= act_mem_gib * thresholds.outlier_median_ratio
+                and rec_mem_gib >= thresholds.absurd_memory_gib
+            ):
                 rec_ratio = round(rec_mem_gib / act_mem_gib, 1)
                 absurd.append({
                     "workload": wl_key, "container": c_name, "woop": woop_tag,
@@ -534,9 +534,14 @@ def analyze_recommendations(
                     "reason": f"Rec {fmt_mem(rec_mem_gib)} is {rec_ratio}x the current request {fmt_mem(act_mem_gib)}",
                 })
 
-            # Baseline ratio breach: current applied >= 10x original baseline (memory)
-            # Catches already-applied absurd recs where rec ≈ current >> original
-            if orig_mem_gib > 0 and act_mem_gib >= orig_mem_gib * thresholds.outlier_median_ratio:
+            # Baseline ratio breach: current applied >= 10x original baseline
+            # (memory) AND absolutely large (applied >= absurd_memory_gib).
+            # Catches already-applied absurd recs where rec ≈ current >> original.
+            if (
+                orig_mem_gib > 0
+                and act_mem_gib >= orig_mem_gib * thresholds.outlier_median_ratio
+                and act_mem_gib >= thresholds.absurd_memory_gib
+            ):
                 base_ratio = round(act_mem_gib / orig_mem_gib, 1)
                 absurd.append({
                     "workload": wl_key, "container": c_name, "woop": woop_tag,
@@ -549,26 +554,7 @@ def analyze_recommendations(
                     "limit_request_ratio": base_ratio,
                     "reason": f"Current {fmt_mem(act_mem_gib)} is {base_ratio}x the original baseline {fmt_mem(orig_mem_gib)}",
                 })
-
-            # Skip mismatch for 0-pod workloads
-            if pod_count <= 0:
-                continue
-
-            # ── Mismatch: rec vs applied divergence ──
-            if act_mem_gib and rec_mem_gib:
-                pct = abs(rec_mem_gib - act_mem_gib) / act_mem_gib * 100
-                abs_delta = abs(rec_mem_gib - act_mem_gib)
-                if pct > thresholds.recommendation_mismatch_pct and abs_delta >= thresholds.mismatch_min_memory_gib:
-                    mismatches.append({
-                        "workload": wl_key, "container": c_name, "woop": woop_tag,
-                        "apply_type": apply_type,
-                        "recommended_memory_gib": round(rec_mem_gib, 1),
-                        "actual_memory_gib": round(act_mem_gib, 1),
-                        "rec_display": fmt_mem(rec_mem_gib),
-                        "applied_display": fmt_mem(act_mem_gib),
-                        "diff_pct": round(pct, 1),
-                        "pod_count": pod_count,
-                    })
+            # DISABLED: mismatch (rec vs applied divergence) detection removed.
 
     return {
         "mismatches": mismatches,

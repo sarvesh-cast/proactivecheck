@@ -16,7 +16,12 @@ from datetime import datetime, timezone
 
 import httpx
 
-from .config import WatchdogConfig
+from .config import (
+    AlertChannel,
+    AlertRoute,
+    DISABLED_CATEGORIES,
+    WatchdogConfig,
+)
 from .models import (
     DedupKey,
     EvaluationResult,
@@ -51,35 +56,57 @@ CATEGORY_DESCRIPTION: dict[str, str] = {}
 
 
 class Notifier:
-    """Posts evaluation results to Slack with deduplication and batch buffering.
+    """Posts evaluation results to Slack with per-category dedup + cadence routing.
 
-    Batch mode (notify_batch_cycles > 1):
-        buffer_findings() is called every eval cycle — it dedup-checks and
-        accumulates actionable findings in an in-memory buffer.
-        flush() is called every N cycles — it merges all buffered findings
-        into a single Slack message, posts it, and records dedup keys only
-        on successful delivery.  If flush fails, the buffer is preserved and
-        keys are NOT recorded, so findings retry on the next flush.
+    Each finding category is routed to a (channel, cadence_minutes) "group"
+    via config.alert_routing.build_routes() — e.g. OOMKill/absurd-recommendation
+    findings go to the internal channel, buffered and flushed once per hour;
+    agent-restart/cascading-scaling findings go to the internal channel every
+    15 min; unschedulable-pod findings stay on the customer channel every
+    15 min (unchanged); memory-leak findings stay on the customer channel but
+    now flush hourly. Categories not explicitly routed fall back to the
+    customer channel at the legacy WATCHDOG_NOTIFY_BATCH_CYCLES cadence.
 
-    Non-batch mode (notify_batch_cycles == 1):
-        notify() works exactly as before — post immediately each cycle.
+    process() is called every eval cycle:
+        1. Handles the daily summary (bypasses routing entirely).
+        2. Drops disabled categories (DISABLED_CATEGORIES) and INFO findings.
+        3. Buffers each remaining finding into its route group, applying
+           within-buffer dedup and cross-window dedup (state.should_notify).
+        4. For every route group with a non-empty buffer that is "due"
+           (state.should_flush_group), flushes that group to its channel as
+           a single Slack message, then records dedup keys + the group's
+           flush timestamp — but ONLY on successful delivery. If posting
+           fails, the buffer is preserved (untouched) and retried next cycle.
 
-    Daily summary and app errors always bypass the buffer.
+    Daily summary and app-execution-failure alerts (notify_app_error) always
+    bypass all routing/buffering — they post immediately on their own channel.
     """
 
     def __init__(self, config: WatchdogConfig, state: StateManager) -> None:
         self.config = config
         self.state = state
         self.webhook_url = config.slack.webhook_url
+        self.internal_webhook_url = config.slack.internal_webhook_url
         self.dedup_minutes = config.slack.dedup_window_minutes
 
-        # ── Batch buffer state ──
-        self._finding_buffer: list[Finding] = []
-        self._buffer_dedup_keys: list[DedupKey] = []
-        self._buffer_keys_set: set[str] = set()  # for within-window dedup
-        self._latest_verdict: Verdict = Verdict.HEALTHY
-        self._latest_summary: str = ""
-        self._latest_eval_at: str = ""
+        # Legacy/default cadence for categories not explicitly routed —
+        # preserves pre-existing behavior (WATCHDOG_NOTIFY_BATCH_CYCLES).
+        self.default_cadence_minutes = max(
+            1, (config.notify_batch_cycles * config.run_interval_seconds) // 60
+        )
+        self._default_route = AlertRoute(self.default_cadence_minutes, AlertChannel.CUSTOMER)
+        self._routes: dict[FindingCategory, AlertRoute] = config.alert_routing.build_routes()
+
+        # ── Per-route-group buffers ──
+        # Keyed by group_key (e.g. "internal:60") so that all categories
+        # sharing a (channel, cadence) combo post as one merged Slack message.
+        self._buffers: dict[str, list[Finding]] = {}
+        self._dedup_keys: dict[str, list[DedupKey]] = {}
+        self._keys_seen: dict[str, set[str]] = {}
+        self._group_route: dict[str, AlertRoute] = {}
+        self._group_verdict: dict[str, Verdict] = {}
+        self._group_summary: dict[str, str] = {}
+        self._group_eval_at: dict[str, str] = {}
 
         # Build config-aware descriptions so alerts explain the exact trigger condition
         self._build_category_descriptions()
@@ -95,19 +122,13 @@ class Notifier:
             FindingCategory.CRASHLOOP.value: (
                 "Triggered when a pod is stuck in CrashLoopBackOff"
             ),
-            FindingCategory.MISMATCH.value: (
-                f"Triggered when WOOP recommendation differs from applied resources "
-                f"by >{t.recommendation_mismatch_pct:.0f}%"
-            ),
+            # NOTE: MISMATCH and DATA_GAP are DISABLED (config.DISABLED_CATEGORIES)
+            # and intentionally have no description entries here.
             FindingCategory.UNSCHEDULABLE.value: (
                 f"Triggered when a pod is stuck in Pending for >{t.pending_pod_minutes} min"
             ),
             FindingCategory.AGENT.value: (
                 "Triggered when CAST AI agent pod is not Running or heartbeat is stale (>10 min)"
-            ),
-            FindingCategory.DATA_GAP.value: (
-                f"Triggered when a workload has optimization enabled but no recommendation "
-                f"for >{t.data_gap_hours}h"
             ),
             FindingCategory.MEMORY_LEAK.value: (
                 "Triggered when memory usage is monotonically increasing across "
@@ -139,19 +160,58 @@ class Notifier:
         """Get category description with trigger condition."""
         return self._cat_descs.get(category, "")
 
-    async def notify(self, result: EvaluationResult, dry_run: bool = False) -> None:
-        """Process evaluation result and post to Slack if warranted.
+    # ── Alert routing helpers ──────────────────────────────────────────
 
-        Rules:
-        - HEALTHY → silence (no post except daily summary)
-        - WARNING/CRITICAL → post, but skip if deduplicated
-        - Daily summary at 08:00 UTC regardless of verdict
+    def _route_for(self, category: FindingCategory) -> AlertRoute:
+        """Return the (cadence, channel) route for a finding category."""
+        return self._routes.get(category, self._default_route)
+
+    @staticmethod
+    def _group_key(route: AlertRoute) -> str:
+        """Stable key identifying a (channel, cadence) notification group."""
+        return f"{route.channel.value}:{route.cadence_minutes}"
+
+    def _webhook_for(self, channel: AlertChannel) -> str:
+        """Resolve the destination webhook URL for a channel.
+
+        Falls back to the customer webhook (with a warning) if the internal
+        webhook isn't configured, so internal alerts are never silently lost.
         """
-        if not self.webhook_url and not dry_run:
+        if channel == AlertChannel.INTERNAL:
+            if self.internal_webhook_url:
+                return self.internal_webhook_url
+            logger.warning(
+                "SLACK_INTERNAL_WEBHOOK_URL not configured — routing internal "
+                "alert to the customer webhook instead"
+            )
+        return self.webhook_url
+
+    def _ensure_group(self, group_key: str, route: AlertRoute) -> None:
+        self._buffers.setdefault(group_key, [])
+        self._dedup_keys.setdefault(group_key, [])
+        self._keys_seen.setdefault(group_key, set())
+        self._group_route.setdefault(group_key, route)
+        self._group_verdict.setdefault(group_key, Verdict.HEALTHY)
+        self._group_summary.setdefault(group_key, "")
+        self._group_eval_at.setdefault(group_key, "")
+
+    async def process(self, result: EvaluationResult, dry_run: bool = False) -> None:
+        """Buffer this cycle's findings into their routed groups, then flush
+        any group that is due for a notification.
+
+        - Disabled categories (DISABLED_CATEGORIES) and INFO-severity
+          findings are dropped entirely — never buffered, never notified.
+        - Daily summary posting bypasses all routing (unchanged behavior,
+          customer channel).
+        - Each route group flushes independently once its own cadence has
+          elapsed (state.should_flush_group), regardless of the other
+          groups' timers — this is the per-alert-type notification cadence.
+        """
+        if not self.webhook_url and not self.internal_webhook_url and not dry_run:
             logger.warning("No Slack webhook URL configured, skipping notification")
             return
 
-        # Check if it's time for daily summary (once per day per cluster)
+        # Daily summary fires immediately regardless of routing/cadence
         now = datetime.now(timezone.utc)
         if (now.hour == self.config.slack.daily_summary_hour_utc
                 and now.minute < 6
@@ -159,172 +219,147 @@ class Notifier:
             await self._post_daily_summary(result, dry_run)
             self.state.record_daily_summary()
 
-        # Only post for actionable findings
-        if not result.has_actionable_findings():
-            logger.info("Verdict: HEALTHY — no notification needed")
-            return
+        if result.has_actionable_findings():
+            self._buffer_result(result)
+        else:
+            logger.info("Verdict: %s — nothing new to buffer", result.verdict.value)
 
-        # Filter findings through dedup (check only — don't record yet)
-        new_findings = []
-        dedup_keys = []
+        await self._flush_due_groups(dry_run=dry_run)
+
+    def _buffer_result(self, result: EvaluationResult) -> None:
+        """Sort one eval cycle's findings into their route-group buffers."""
+        added_by_group: dict[str, int] = {}
         for finding in result.findings:
             if finding.severity == Severity.INFO:
                 continue  # don't post info-level findings
+            if finding.category in DISABLED_CATEGORIES:
+                continue  # never evaluated/notified — safety net
 
-            key = DedupKey.from_finding(finding)
-            if self.state.should_notify(key, self.dedup_minutes):
-                new_findings.append(finding)
-                dedup_keys.append(key)
-            else:
-                logger.info("Deduplicated: %s on %s", finding.category, finding.workload)
-
-        if not new_findings:
-            logger.info("All findings deduplicated, skipping notification")
-            return
-
-        # Build and send the message
-        message = self._format_message(result.verdict, result.summary, new_findings, result.evaluated_at)
-
-        if dry_run:
-            logger.info("[DRY RUN] Would post to Slack:\n%s", json.dumps(message, indent=2))
-            # Record dedup on dry-run so repeated dry-runs behave realistically
-            for key in dedup_keys:
-                self.state.record_notification(key)
-            return
-
-        posted = await self._post_to_slack(message)
-        if posted:
-            # Only record dedup after successful Slack delivery
-            for key in dedup_keys:
-                self.state.record_notification(key)
-        else:
-            logger.warning(
-                "Slack post failed — %d findings will be retried next cycle",
-                len(new_findings),
-            )
-
-    async def buffer_findings(self, result: EvaluationResult, dry_run: bool = False) -> int:
-        """Buffer actionable findings from one eval cycle for later flush.
-
-        Performs dedup check (state-level cross-window) and within-buffer
-        dedup (same category+workload already buffered this window).
-
-        Also handles daily summary posting (bypasses buffer).
-
-        Returns the count of new findings added to the buffer.
-        """
-        if not self.webhook_url and not dry_run:
-            logger.warning("No Slack webhook URL configured, skipping buffer")
-            return 0
-
-        # Daily summary fires immediately regardless of batch cycle
-        now = datetime.now(timezone.utc)
-        if (now.hour == self.config.slack.daily_summary_hour_utc
-                and now.minute < 6
-                and self.state.should_post_daily_summary()):
-            await self._post_daily_summary(result, dry_run)
-            self.state.record_daily_summary()
-
-        # Track the latest/worst verdict across the batch window
-        _VERDICT_RANK = {Verdict.HEALTHY: 0, Verdict.WARNING: 1, Verdict.CRITICAL: 2}
-        if _VERDICT_RANK.get(result.verdict, 0) >= _VERDICT_RANK.get(self._latest_verdict, 0):
-            self._latest_verdict = result.verdict
-            self._latest_summary = result.summary
-        # Always update eval_at to the most recent
-        self._latest_eval_at = result.evaluated_at
-
-        if not result.has_actionable_findings():
-            logger.info("Verdict: %s — nothing to buffer", result.verdict.value)
-            return 0
-
-        added = 0
-        for finding in result.findings:
-            if finding.severity == Severity.INFO:
-                continue
+            route = self._route_for(finding.category)
+            group_key = self._group_key(route)
+            self._ensure_group(group_key, route)
 
             key = DedupKey.from_finding(finding)
             key_str = f"{key.category}:{key.workload}"
 
-            # Within-buffer dedup: don't add the same finding twice in one window
-            if key_str in self._buffer_keys_set:
-                logger.debug("Buffer dedup (within-window): %s", key_str)
+            # Within-buffer dedup: don't add the same finding twice before flush
+            if key_str in self._keys_seen[group_key]:
+                logger.debug("Buffer dedup (within-window) [%s]: %s", group_key, key_str)
                 continue
 
-            # Cross-window dedup via state (same as notify())
+            # Cross-window dedup via state (shared dedup window across all groups)
             if not self.state.should_notify(key, self.dedup_minutes):
                 logger.info("Deduplicated (cross-window): %s on %s", finding.category, finding.workload)
                 continue
 
-            self._finding_buffer.append(finding)
-            self._buffer_dedup_keys.append(key)
-            self._buffer_keys_set.add(key_str)
-            added += 1
+            self._buffers[group_key].append(finding)
+            self._dedup_keys[group_key].append(key)
+            self._keys_seen[group_key].add(key_str)
+            added_by_group[group_key] = added_by_group.get(group_key, 0) + 1
 
-        logger.info("Buffered %d new findings (total buffer: %d)", added, len(self._finding_buffer))
-        return added
+        # Track worst verdict + latest summary per group (only groups touched
+        # this cycle — an untouched group's verdict shouldn't regress to HEALTHY
+        # just because this cycle had no findings for it).
+        _VERDICT_RANK = {Verdict.HEALTHY: 0, Verdict.WARNING: 1, Verdict.CRITICAL: 2}
+        for group_key in added_by_group:
+            if _VERDICT_RANK.get(result.verdict, 0) >= _VERDICT_RANK.get(self._group_verdict[group_key], 0):
+                self._group_verdict[group_key] = result.verdict
+                self._group_summary[group_key] = result.summary
+            self._group_eval_at[group_key] = result.evaluated_at
 
-    async def flush(self, dry_run: bool = False) -> None:
-        """Flush the accumulated finding buffer to Slack.
+        if added_by_group:
+            logger.info("Buffered findings by group: %s", added_by_group)
 
-        Posts all buffered findings as a single merged message using the
-        worst verdict seen in the batch window. Records dedup keys only
-        after successful Slack delivery.
+    async def _flush_due_groups(self, dry_run: bool = False) -> None:
+        """Flush every route group whose cadence has elapsed and has pending findings."""
+        for group_key, route in list(self._group_route.items()):
+            if not self._buffers.get(group_key):
+                continue  # nothing pending — never advances the flush timer
+            if not self.state.should_flush_group(group_key, route.cadence_minutes):
+                logger.debug(
+                    "Group %s not due yet (cadence=%dm) — %d finding(s) pending",
+                    group_key, route.cadence_minutes, len(self._buffers[group_key]),
+                )
+                continue
+            await self._flush_group(group_key, dry_run=dry_run)
 
-        If the buffer is empty (all cycles were HEALTHY), does nothing.
-        Clears the buffer after successful flush or dry-run.
-        """
-        if not self._finding_buffer:
-            logger.info("Flush: buffer empty — nothing to post")
-            self._reset_buffer()
+    async def _flush_group(self, group_key: str, dry_run: bool = False) -> None:
+        """Post one route group's buffered findings as a single Slack message."""
+        findings = self._buffers.get(group_key, [])
+        if not findings:
             return
 
+        route = self._group_route[group_key]
+        verdict = self._group_verdict.get(group_key, Verdict.HEALTHY)
+        summary = self._group_summary.get(group_key, "")
+        evaluated_at = self._group_eval_at.get(group_key, "")
+
         logger.info(
-            "Flushing %d findings (verdict=%s)",
-            len(self._finding_buffer),
-            self._latest_verdict.value,
+            "Flushing group %s (%d finding(s), verdict=%s)",
+            group_key, len(findings), verdict.value,
         )
 
         message = self._format_message(
-            self._latest_verdict,
-            self._latest_summary,
-            self._finding_buffer,
-            self._latest_eval_at,
+            verdict, summary, findings, evaluated_at,
+            cadence_minutes=route.cadence_minutes,
         )
+        webhook_url = self._webhook_for(route.channel)
 
         if dry_run:
-            logger.info("[DRY RUN] Would flush to Slack:\n%s", json.dumps(message, indent=2))
-            # Record dedup on dry-run so repeated dry-runs behave realistically
-            for key in self._buffer_dedup_keys:
+            logger.info("[DRY RUN] Would flush group %s to Slack:\n%s", group_key, json.dumps(message, indent=2))
+            for key in self._dedup_keys.get(group_key, []):
                 self.state.record_notification(key)
-            self._reset_buffer()
+            self.state.record_group_flush(group_key)
+            self._reset_group(group_key)
             return
 
-        posted = await self._post_to_slack(message)
+        posted = await self._post_to_slack(message, webhook_url=webhook_url)
         if posted:
-            for key in self._buffer_dedup_keys:
+            for key in self._dedup_keys.get(group_key, []):
                 self.state.record_notification(key)
-            self._reset_buffer()
-            logger.info("Flush: posted successfully, buffer cleared")
+            self.state.record_group_flush(group_key)
+            self._reset_group(group_key)
+            logger.info("Flush: group %s posted successfully, buffer cleared", group_key)
         else:
             logger.warning(
-                "Flush failed — %d findings preserved for next flush attempt",
-                len(self._finding_buffer),
+                "Flush failed for group %s — %d finding(s) preserved for retry",
+                group_key, len(findings),
             )
-            # Do NOT clear buffer or record keys — retry next flush
+            # Do NOT clear buffer, record keys, or record the flush timestamp —
+            # retry on the next due check.
 
-    def _reset_buffer(self) -> None:
-        """Clear all buffer state for the next batch window."""
-        self._finding_buffer.clear()
-        self._buffer_dedup_keys.clear()
-        self._buffer_keys_set.clear()
-        self._latest_verdict = Verdict.HEALTHY
-        self._latest_summary = ""
-        self._latest_eval_at = ""
+    async def flush_all(self, dry_run: bool = False) -> None:
+        """Force-flush every group with pending findings, ignoring cadence.
+
+        Used for graceful shutdown (--once mode) so buffered findings aren't
+        silently lost when the process exits before a group's cadence elapses.
+        """
+        for group_key in list(self._buffers.keys()):
+            if self._buffers.get(group_key):
+                await self._flush_group(group_key, dry_run=dry_run)
+
+    def _reset_group(self, group_key: str) -> None:
+        """Clear one route group's buffer state after a successful flush."""
+        self._buffers[group_key] = []
+        self._dedup_keys[group_key] = []
+        self._keys_seen[group_key] = set()
+        self._group_verdict[group_key] = Verdict.HEALTHY
+        self._group_summary[group_key] = ""
+        self._group_eval_at[group_key] = ""
 
     @property
     def buffer_size(self) -> int:
-        """Number of findings currently in the buffer."""
-        return len(self._finding_buffer)
+        """Total number of findings currently buffered across all groups."""
+        return sum(len(v) for v in self._buffers.values())
+
+    @property
+    def has_pending(self) -> bool:
+        """True if any route group has unflushed findings."""
+        return any(self._buffers.values())
+
+    def buffer_size_for(self, channel: AlertChannel, cadence_minutes: int) -> int:
+        """Number of findings currently buffered for a specific (channel, cadence) group."""
+        return len(self._buffers.get(f"{channel.value}:{cadence_minutes}", []))
 
     def _cluster_header(self) -> str:
         """Return a formatted cluster identifier: name + short ID."""
@@ -417,6 +452,7 @@ class Notifier:
         summary: str,
         findings: list[Finding],
         evaluated_at: str = "",
+        cadence_minutes: int | None = None,
     ) -> dict:
         """Format findings into a compact Slack Block Kit message with tabular findings."""
         emoji = VERDICT_EMOJI[verdict]
@@ -444,7 +480,7 @@ class Notifier:
             },
             {
                 "type": "section",
-                "text": {"type": "mrkdwn", "text": f"*Cluster:* {cluster}\n{summary}"},
+                "text": {"type": "mrkdwn", "text": f"*Cluster:* {cluster}"},
             },
             {"type": "divider"},
         ]
@@ -546,8 +582,10 @@ class Notifier:
         if console:
             footer_parts.append(f"<{console}|Console>")
         footer_parts.append(datetime.now(timezone.utc).strftime("%H:%M UTC"))
-        batch_cycles = self.config.notify_batch_cycles
-        interval_min = (batch_cycles * self.config.run_interval_seconds) // 60
+        interval_min = (
+            cadence_minutes if cadence_minutes is not None
+            else (self.config.notify_batch_cycles * self.config.run_interval_seconds) // 60
+        )
         footer_parts.append(f"Next in {interval_min}m")
 
         blocks.append({
@@ -557,7 +595,7 @@ class Notifier:
 
         return {
             "blocks": blocks,
-            "text": f"{emoji} {verdict.value} — {cluster_label}: {summary}",
+            "text": f"{emoji} {verdict.value} — {cluster_label}",
         }
 
     @staticmethod
@@ -764,12 +802,7 @@ class Notifier:
         )
         remaining = len(groups) - 10
         overflow = f"\n_+{remaining} more workload types_" if remaining > 0 else ""
-        action = (
-            "→ Investigate why WOOP is generating an extreme recommendation. "
-            "Check if an outlier pod is driving this via the Max Usage strategy. "
-            "Consider setting a hard cap on recommendations for this workload."
-        )
-        return f"{header}{table}{overflow}\n_{action}_"
+        return f"{header}{table}{overflow}"
 
     def _render_ratio_breaches(
         self, sev_emoji: str, cluster: str,
@@ -777,7 +810,8 @@ class Notifier:
     ) -> str:
         header = (
             f"{sev_emoji} *Ratio Breaches* "
-            f"(recommendation ≥ {self.config.thresholds.outlier_median_ratio:.0f}x current request) "
+            f"(recommendation ≥ {self.config.thresholds.outlier_median_ratio:.0f}x current request "
+            f"AND ≥ {self.config.thresholds.absurd_memory_gib:.0f} GiB) "
             f"— {len(items)} finding(s) on `{cluster}`"
             f"\n_WOOP recommending far more than the pod currently requests_\n"
         )
@@ -805,12 +839,7 @@ class Notifier:
         )
         remaining = len(groups) - 10
         overflow = f"\n_+{remaining} more workload types_" if remaining > 0 else ""
-        action = (
-            "→ A large ratio means WOOP thinks the workload needs much more than it currently requests. "
-            "Check workload metrics in CAST AI Console → WOOP → select the workload. "
-            "If the spike is from an outlier pod, consider switching from Max Usage to a percentile-based strategy."
-        )
-        return f"{header}{table}{overflow}\n_{action}_"
+        return f"{header}{table}{overflow}"
 
     def _render_baseline_breaches(
         self, sev_emoji: str, cluster: str,
@@ -818,7 +847,8 @@ class Notifier:
     ) -> str:
         header = (
             f"{sev_emoji} *Baseline Drift* "
-            f"(applied ≥ {self.config.thresholds.outlier_median_ratio:.0f}x original baseline) "
+            f"(applied ≥ {self.config.thresholds.outlier_median_ratio:.0f}x original baseline "
+            f"AND ≥ {self.config.thresholds.absurd_memory_gib:.0f} GiB) "
             f"— {len(items)} finding(s) on `{cluster}`"
             f"\n_Current resources have drifted far from the original workload spec_\n"
         )
@@ -846,12 +876,7 @@ class Notifier:
         )
         remaining = len(groups) - 10
         overflow = f"\n_+{remaining} more workload types_" if remaining > 0 else ""
-        action = (
-            "→ WOOP has gradually increased resources far beyond the original spec. "
-            "Review whether the workload genuinely needs this much or if a compounding recommendation loop is at play. "
-            "Consider resetting to a known-good baseline."
-        )
-        return f"{header}{table}{overflow}\n_{action}_"
+        return f"{header}{table}{overflow}"
 
     def _render_mismatches(
         self, sev_emoji: str, cluster: str,
@@ -892,15 +917,7 @@ class Notifier:
         )
         remaining = len(groups) - 10
         overflow = f"\n_+{remaining} more workload types_" if remaining > 0 else ""
-        action = (
-            "→ *What this means:* WOOP has a new recommendation but the pod hasn't picked it up yet. "
-            "Common causes: rollout strategy is set to one-by-one and hasn't cycled this pod yet, "
-            "the workload has a PDB blocking restarts, or apply mode is paused.\n"
-            "→ *Action:* In CAST AI Console → WOOP → select the workload → check rollout status "
-            "and apply type. If IMMEDIATE, the pod should restart soon. If DEFERRED, the recommendation "
-            "applies on next natural restart."
-        )
-        return f"{header}{table}{overflow}\n{action}"
+        return f"{header}{table}{overflow}"
 
     # ── Per-category table renderers ────────────────────────────────
     # Each parses evidence JSON (enriched from snapshot in evaluator)
@@ -1017,7 +1034,7 @@ class Notifier:
         if len(causes) > 5:
             cause_text += f"\n_+{len(causes) - 5} more causes_"
         table_section = f"{table}\n" if table else ""
-        return f"{header}{table_section}*Analysis:*\n{cause_text}\n_→ {findings[0].suggested_action}_"
+        return f"{header}{table_section}*Analysis:*\n{cause_text}"
 
     def _render_crashloop_table(
         self, sev_emoji: str, cluster: str, findings: list[Finding],
@@ -1047,7 +1064,7 @@ class Notifier:
 
         table = self._make_table(["Workload", "Kind", "WOOP", "Container", "Restarts"], rows)
         extra = f"\n_+{len(findings) - 15} more_" if len(findings) > 15 else ""
-        return f"{header}{table}{extra}\n_→ {findings[0].suggested_action}_"
+        return f"{header}{table}{extra}"
 
     def _render_unschedulable_table(
         self, sev_emoji: str, cluster: str, findings: list[Finding],
@@ -1073,7 +1090,7 @@ class Notifier:
 
         table = self._make_table(["Pod", "Reason"], rows)
         cause_text = "\n".join(causes[:5])
-        return f"{header}{table}\n*Analysis:*\n{cause_text}\n_→ {findings[0].suggested_action}_"
+        return f"{header}{table}\n*Analysis:*\n{cause_text}"
 
     def _render_agent_table(
         self, sev_emoji: str, cluster: str, cat_key: str, findings: list[Finding],
@@ -1128,12 +1145,12 @@ class Notifier:
 
         table = self._make_table(["Pod", "Phase", "Restarts", "Rate"], rows)
         cause_text = "\n".join(causes[:3])
-        return f"{header}{table}\n*Analysis:*\n{cause_text}\n_→ {findings[0].suggested_action}_"
+        return f"{header}{table}\n*Analysis:*\n{cause_text}"
 
     def _render_data_gap_table(
         self, sev_emoji: str, cluster: str, findings: list[Finding],
     ) -> str:
-        desc = CATEGORY_DESCRIPTION[FindingCategory.DATA_GAP.value]
+        desc = CATEGORY_DESCRIPTION.get(FindingCategory.DATA_GAP.value, "")
         header = (
             f"{sev_emoji} *Data Gaps* — {len(findings)} finding(s) on `{cluster}`\n"
             f"_{desc}_\n"
@@ -1169,7 +1186,7 @@ class Notifier:
         table = self._make_table(["Workload", "Kind", "Pods", "Rec Status", "Age", "Enabled"], rows)
         if len(findings) > 15:
             table += f"\n_+{len(findings) - 15} more_"
-        return f"{header}{table}\n_→ {findings[0].suggested_action}_"
+        return f"{header}{table}"
 
     def _render_memory_leak_table(
         self, sev_emoji: str, cluster: str, findings: list[Finding],
@@ -1202,7 +1219,7 @@ class Notifier:
 
         table = self._make_table(["Workload", "Kind", "WOOP", "Current", "Growth", "Trend (MiB)"], rows)
         cause_text = "\n".join(causes[:5])
-        return f"{header}{table}\n*Analysis:*\n{cause_text}\n_→ {findings[0].suggested_action}_"
+        return f"{header}{table}\n*Analysis:*\n{cause_text}"
 
     def _render_cascading_table(
         self, sev_emoji: str, cluster: str, findings: list[Finding],
@@ -1226,7 +1243,7 @@ class Notifier:
 
         table = self._make_table(["Nodes", "Node Δ%", "Pods", "Pod Δ%"], rows)
         cause_text = "\n".join(causes[:3])
-        return f"{header}{table}\n*Analysis:*\n{cause_text}\n_→ {findings[0].suggested_action}_"
+        return f"{header}{table}\n*Analysis:*\n{cause_text}"
 
     def _render_webhook_table(
         self, sev_emoji: str, cluster: str, findings: list[Finding],
@@ -1261,7 +1278,7 @@ class Notifier:
         col2 = "Detail" if has_signal_type else "Error"
         table = self._make_table([col1, col2], rows)
         cause_text = "\n".join(causes[:3])
-        return f"{header}{table}\n*Analysis:*\n{cause_text}\n_→ {findings[0].suggested_action}_"
+        return f"{header}{table}\n*Analysis:*\n{cause_text}"
 
     def _render_unhealthy_table(
         self, sev_emoji: str, cluster: str, findings: list[Finding],
@@ -1306,7 +1323,7 @@ class Notifier:
         if len(causes) > 5:
             cause_text += f"\n_+{len(causes) - 5} more_"
         table_section = f"{table}\n" if table else ""
-        return f"{header}{table_section}*Analysis:*\n{cause_text}\n_→ {findings[0].suggested_action}_"
+        return f"{header}{table_section}*Analysis:*\n{cause_text}"
 
     def _render_generic_table(
         self, sev_emoji: str, cluster: str, cat_key: str, findings: list[Finding],
@@ -1323,9 +1340,8 @@ class Notifier:
         for f in findings[:15]:
             rows.append([f.workload, f.what])
         table = self._make_table(["Workload", "Issue"], rows)
-        action = findings[0].suggested_action
         overflow = f"\n_+{len(findings) - 15} more_" if len(findings) > 15 else ""
-        return f"{header}{table}{overflow}\n_→ {action}_"
+        return f"{header}{table}{overflow}"
 
     @staticmethod
     def _group_by_workload_name(
@@ -1342,14 +1358,19 @@ class Notifier:
         # Sort by count descending so worst offenders show first
         return dict(sorted(groups.items(), key=lambda kv: len(kv[1]), reverse=True))
 
-    async def _post_to_slack(self, message: dict) -> bool:
-        """POST message to Slack webhook with error handling.
+    async def _post_to_slack(self, message: dict, webhook_url: str | None = None) -> bool:
+        """POST message to a Slack webhook with error handling.
+
+        Defaults to the customer webhook (self.webhook_url) when no explicit
+        `webhook_url` is given — used by daily summary and any other caller
+        that doesn't need internal-channel routing.
 
         Returns True on success, False on failure (timeout, HTTP error, etc.).
         """
+        url = webhook_url or self.webhook_url
         try:
             async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.post(self.webhook_url, json=message)
+                resp = await client.post(url, json=message)
                 if resp.status_code != 200:
                     logger.error(
                         "Slack webhook returned %d: %s",

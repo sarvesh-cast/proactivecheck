@@ -51,6 +51,7 @@ class StateManager:
             data.setdefault("data_gap_first_seen", {})
             data.setdefault("pending_pod_first_seen", {})
             data.setdefault("last_daily_summary_date", "")
+            data.setdefault("last_group_flush", {})
             return data
         except (json.JSONDecodeError, ValueError, KeyError) as e:
             logger.warning("State file corrupted (%s), resetting: %s", self.state_file, e)
@@ -63,6 +64,7 @@ class StateManager:
             "data_gap_first_seen": {},  # {"ns/workload": iso_timestamp}
             "pending_pod_first_seen": {},  # {"ns/pod_name": iso_timestamp}
             "last_daily_summary_date": "",  # "YYYY-MM-DD" — prevents double-posting
+            "last_group_flush": {},  # {route_group_key: last_flushed_iso} — per-alert-cadence suppression
         }
 
     def save(self) -> None:
@@ -627,6 +629,35 @@ class StateManager:
             except (ValueError, TypeError):
                 pass  # drop corrupt entries
         self._state["dedup_log"] = cleaned
+
+    # ── Per-alert-group notification cadence ──────────────────────────
+    #
+    # Independent of the dedup log above (which suppresses the *same*
+    # category+workload within a short window), this tracks the last time
+    # each notification *group* (a channel + cadence bucket, e.g.
+    # "internal:60") was flushed to Slack — enabling per-category cadences
+    # (e.g. hourly for OOMKill/absurd-recommendation alerts, 15-min for
+    # agent-restart/cascading-scaling) independent of the global batch cycle.
+
+    def should_flush_group(self, group_key: str, cadence_minutes: int) -> bool:
+        """Return True if `group_key` is due for a flush.
+
+        Due when it has never been flushed, or when at least
+        `cadence_minutes` have elapsed since the last flush.
+        """
+        last = self._state.get("last_group_flush", {}).get(group_key)
+        if not last:
+            return True
+        try:
+            last_time = datetime.fromisoformat(last)
+            elapsed_min = (datetime.now(timezone.utc) - last_time).total_seconds() / 60
+            return elapsed_min >= cadence_minutes
+        except (ValueError, TypeError):
+            return True  # corrupt timestamp → allow flush
+
+    def record_group_flush(self, group_key: str) -> None:
+        """Record that `group_key` was just flushed to Slack."""
+        self._state.setdefault("last_group_flush", {})[group_key] = datetime.now(timezone.utc).isoformat()
 
     def should_post_daily_summary(self) -> bool:
         """Return True if no daily summary has been posted today (UTC)."""

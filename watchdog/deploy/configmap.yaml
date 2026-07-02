@@ -34,8 +34,22 @@ data:
 
   # ── Slack ─────────────────────────────────────────────────────
   SLACK_CHANNEL: ""
+  SLACK_INTERNAL_CHANNEL: "#cs-gripsecurity-internal-alerts"
   SLACK_DEDUP_MINUTES: "30"
   SLACK_DAILY_SUMMARY_HOUR_UTC: "8"
+
+  # ── Per-category alert notification cadence ────────────────────
+  # Internal, hourly: OOMKill Spiral, absurd recommendations
+  WATCHDOG_INTERNAL_HOURLY_CADENCE_MINUTES: "60"
+  # Internal, every 15 min: agent restarts, cascading scaling
+  WATCHDOG_INTERNAL_CADENCE_MINUTES: "15"
+  # Customer, every 15 min: unschedulable pods (unchanged)
+  WATCHDOG_CUSTOMER_CADENCE_MINUTES: "15"
+  # Customer, hourly: memory leak (cadence changed; detection + channel unchanged)
+  WATCHDOG_CUSTOMER_MEMORY_LEAK_CADENCE_MINUTES: "60"
+  # Legacy default cadence (in 5-min cycles) for categories not explicitly
+  # routed above (e.g. CrashLoop, agent-down, webhook failure)
+  WATCHDOG_NOTIFY_BATCH_CYCLES: "3"
 
   # ── Snapshot Analyzer (Tier 2 fallback) ────────────────────────
   # snapshot-cli environment (handles auth internally, no GCS SA needed)

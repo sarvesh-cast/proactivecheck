@@ -8,7 +8,7 @@ MCP server which provides access to:
     - get_cluster_snapshot_summary  → node count, cluster metadata
 
   WOOP tools:
-    - woop_analyze_with_code        → server-side detection (absurd, mismatch, gaps)
+    - woop_analyze_with_code        → server-side detection (absurd recommendations)
     - woop_get_oom_summary          → OOM kills ranked by workload
     - woop_get_workload_resource_ratios → limit/request ratio checks
 
@@ -266,7 +266,7 @@ class Collector:
 
         Per design doc, these run concurrently:
           1. analyze_snapshot_with_code  → pods, nodes, deployments, agents
-          2. woop_analyze_with_code      → recommendations, mismatches, absurd
+          2. woop_analyze_with_code      → recommendations, absurd
           3. woop_get_oom_summary        → OOM kills by workload (last hour)
           4. woop_get_workload_resource_ratios → tight limit detection
           5. get_cluster_details + get_cluster_snapshot_summary → metadata
@@ -738,7 +738,10 @@ result = {
 
         Instead of fetching all workloads over the wire and iterating locally,
         we send Python code to the server that scans all workloads and returns
-        only the findings (mismatches, absurd, data_gaps, summary).
+        only the findings (absurd, summary). NOTE: mismatch and data_gap
+        detection have been intentionally removed (DISABLED_CATEGORIES in
+        config.py) — the result always carries empty "mismatches"/"data_gaps"
+        lists for schema compatibility with downstream code.
         """
         t = self.config.thresholds
         known_s2z = self.config.cluster.known_scale_to_zero_workloads
@@ -748,9 +751,6 @@ result = {
         analysis_code = f'''
 AM = {t.absurd_memory_gib}
 AC = {t.absurd_cpu_cores}
-MP = {t.recommendation_mismatch_pct}
-MMG = {t.mismatch_min_memory_gib}
-MMC = {t.mismatch_min_cpu_cores}
 OR = {t.outlier_median_ratio}
 S2Z = {known_s2z_json}
 
@@ -767,10 +767,11 @@ def mk(wk, cn, wt, x):
     return d
 
 wls = get_workloads()
+# NOTE: mismatch (mm) and data_gap (dg) detection are DISABLED — these lists
+# stay empty. Kept in the result dict for schema compatibility.
 mm = []
 ab = []
 dg = []
-dgs = set()
 rl = {{}}
 wm = {{}}
 su = {{"managed": 0, "read_only": 0, "undefined": 0, "total": len(wls)}}
@@ -793,22 +794,14 @@ for wl in wls:
             break
     if skip:
         continue
-    kd = kd_raw
-    if kd in ("Job", "CronJob"):
+    if kd_raw in ("Job", "CronJob"):
         continue
     ctrs = wl.get("containers") or []
-    rs = wl.get("recommendationStatus", "")
     hr = False
     for chk in ctrs:
         if chk.get("recommendation"):
             hr = True
             break
-    pc = wl.get("podCount", 0) or 0
-    if mg == "MANAGED" and not hr:
-        if pc > 0 and wk not in dgs and rs not in ("STATUS_APPLIED", "STATUS_WAITING"):
-            dgs.add(wk)
-            dg.append({{"workload": wk, "woop": wt, "kind": kd, "pod_count": pc, "rec_status": rs or "NONE", "reason": "No active recommendation"}})
-        continue
     if mg != "MANAGED" or not hr or not ctrs:
         continue
     for ct in ctrs:
@@ -828,18 +821,16 @@ for wl in wls:
             ab.append(mk(wk, cn, wt, {{"sub_type": "cap_breach", "recommended_memory_gib": round(rm, 1), "applied_memory_gib": round(am, 1), "rec_display": fm(rm), "applied_display": fm(am), "reason": "WOOP recommends " + fm(rm)}}))
         if am > AM:
             ab.append(mk(wk, cn, wt, {{"sub_type": "cap_breach", "applied_memory_gib": round(am, 1), "recommended_memory_gib": round(rm, 1), "rec_display": fm(rm), "applied_display": fm(am), "reason": "Applied " + fm(am) + " (rec " + fm(rm) + ")"}}))
-        if am > 0 and rm >= am * OR:
+        # Ratio breach only fires when the recommendation is BOTH >= OR x the
+        # current request AND absolutely large (>= AM GiB). Absolute cap
+        # breaches (rm/am > AM above) are unchanged.
+        if am > 0 and rm >= am * OR and rm >= AM:
             r = round(rm / am, 1)
             ab.append(mk(wk, cn, wt, {{"sub_type": "ratio_breach", "recommended_memory_gib": round(rm, 1), "applied_memory_gib": round(am, 1), "rec_display": fm(rm), "applied_display": fm(am), "limit_request_ratio": r, "reason": "Rec " + fm(rm) + " is " + str(r) + "x current " + fm(am)}}))
-        if om > 0 and am >= om * OR:
+        # Baseline drift breach: same absolute-size gate (applied >= AM GiB).
+        if om > 0 and am >= om * OR and am >= AM:
             r = round(am / om, 1)
             ab.append(mk(wk, cn, wt, {{"sub_type": "baseline_ratio_breach", "recommended_memory_gib": round(rm, 1), "applied_memory_gib": round(am, 1), "original_memory_gib": round(om, 3), "rec_display": fm(am), "applied_display": fm(om), "limit_request_ratio": r, "reason": "Current " + fm(am) + " is " + str(r) + "x baseline " + fm(om)}}))
-        if pc <= 0:
-            continue
-        if am and rm:
-            p = abs(rm - am) / am * 100
-            if p > MP and abs(rm - am) >= MMG:
-                mm.append(mk(wk, cn, wt, {{"apply_type": at, "recommended_memory_gib": round(rm, 1), "actual_memory_gib": round(am, 1), "rec_display": fm(rm), "applied_display": fm(am), "diff_pct": round(p, 1)}}))
 
 result = {{"mismatches": mm, "absurd": ab, "data_gaps": dg, "summary": su, "rec_lookup": rl, "woop_meta": wm}}
 '''
@@ -847,7 +838,7 @@ result = {{"mismatches": mm, "absurd": ab, "data_gaps": dg, "summary": su, "rec_
         woop_args = {
             "cluster_id_or_name": self.cluster_id,
             "analysis_code": analysis_code,
-            "description": "WOOP watchdog: detect absurd recs, mismatches, data gaps, broken multipliers",
+            "description": "WOOP watchdog: detect absurd recs, broken multipliers",
             "timeout": 45,
         }
         if self.org_id:
