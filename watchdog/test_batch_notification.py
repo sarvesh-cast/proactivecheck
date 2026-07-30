@@ -36,6 +36,7 @@ os.environ["WATCHDOG_DRY_RUN"] = "true"
 os.environ["WATCHDOG_LOG_LEVEL"] = "ERROR"
 
 from watchdog.config import AlertChannel, DISABLED_CATEGORIES, WatchdogConfig
+from watchdog.digest_state import DigestStateManager
 from watchdog.models import (
     DedupKey,
     EvaluationResult,
@@ -106,10 +107,18 @@ def make_result(
     )
 
 
-def fresh_notifier() -> tuple[Notifier, StateManager]:
+def fresh_digest_state() -> DigestStateManager:
+    path = os.path.join(_TEST_STATE_DIR, f"digest_{_test_counter[0]}.json")
+    _test_counter[0] += 1
+    return DigestStateManager(path)
+
+
+def fresh_notifier(
+    digest_state: DigestStateManager | None = None,
+) -> tuple[Notifier, StateManager]:
     config = WatchdogConfig()
     state = StateManager(_test_state_file(), 12)
-    return Notifier(config, state), state
+    return Notifier(config, state, digest_state=digest_state), state
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -483,6 +492,119 @@ async def test_14_slack_block_limits():
 
 
 # ═══════════════════════════════════════════════════════════════════
+# TEST 15: Customer flush records digest events; internal does not
+# ═══════════════════════════════════════════════════════════════════
+async def test_15_digest_records_customer_only():
+    print("\n═══ TEST 15: Digest records customer-channel posts only ═══")
+    ds = fresh_digest_state()
+    n, state = fresh_notifier(digest_state=ds)
+
+    posted = []
+    n._post_to_slack = AsyncMock(side_effect=lambda msg, webhook_url=None: posted.append(webhook_url) or True)
+
+    r = make_result(Verdict.CRITICAL, [
+        make_finding(Severity.CRITICAL, FindingCategory.UNSCHEDULABLE, "ns/wl-pending"),
+    ])
+    await n.process(r, dry_run=False)
+    check(ds.event_count == 1, f"Customer flush recorded 1 digest event (got {ds.event_count})")
+
+    ds2 = fresh_digest_state()
+    n2, _ = fresh_notifier(digest_state=ds2)
+    n2._post_to_slack = AsyncMock(return_value=True)
+    r2 = make_result(Verdict.CRITICAL, [
+        make_finding(Severity.CRITICAL, FindingCategory.AGENT, "castai-agent/castai-agent"),
+    ])
+    await n2.process(r2, dry_run=False)
+    check(ds2.event_count == 0, f"Internal flush not recorded in digest (got {ds2.event_count})")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# TEST 16: Digest aggregates by cluster (same workload on 2 clusters)
+# ═══════════════════════════════════════════════════════════════════
+async def test_16_digest_cross_cluster_sections():
+    print("\n═══ TEST 16: Digest — same workload on 2 clusters → 2 sections ═══")
+    ds = fresh_digest_state()
+    ds.record_customer_post(
+        [make_finding(Severity.CRITICAL, FindingCategory.UNSCHEDULABLE, "ns/shared-app")],
+        cluster_id="cluster-aaaa-1111",
+        cluster_name="prod-east",
+    )
+    ds.record_customer_post(
+        [make_finding(Severity.CRITICAL, FindingCategory.UNSCHEDULABLE, "ns/shared-app")],
+        cluster_id="cluster-bbbb-2222",
+        cluster_name="prod-west",
+    )
+    agg = ds.aggregate_for_digest()
+    check(agg.cluster_count == 2, f"Two cluster sections (got {agg.cluster_count})")
+    check(agg.total_notifications == 2, f"Two notifications total (got {agg.total_notifications})")
+    workloads = [
+        cat.workloads[0].workload
+        for cl in agg.clusters
+        for cat in cl.categories
+    ]
+    check(workloads.count("ns/shared-app") == 2, "Same workload appears under each cluster section")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# TEST 17: Digest collapses repeated posts (times=N within cluster)
+# ═══════════════════════════════════════════════════════════════════
+async def test_17_digest_times_within_cluster():
+    print("\n═══ TEST 17: Digest — same workload/cluster aggregated to times=N ═══")
+    ds = fresh_digest_state()
+    finding = make_finding(Severity.CRITICAL, FindingCategory.UNSCHEDULABLE, "ns/wl-A")
+    for _ in range(3):
+        ds.record_customer_post(
+            [finding],
+            cluster_id="cluster-aaaa-1111",
+            cluster_name="prod-east",
+        )
+    agg = ds.aggregate_for_digest()
+    row = agg.clusters[0].categories[0].workloads[0]
+    check(row.times == 3, f"times=3 for repeated posts (got {row.times})")
+    check(row.workload == "ns/wl-A", "Workload preserved in aggregation")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# TEST 18: Digest cadence, all-clear, and failed post retry
+# ═══════════════════════════════════════════════════════════════════
+async def test_18_digest_cadence_and_retry():
+    print("\n═══ TEST 18: Digest cadence, all-clear, failed post retry ═══")
+    ds = fresh_digest_state()
+    os.environ["SLACK_DIGEST_WEBHOOK_URL"] = "https://hooks.slack.com/digest-test"
+    n, _ = fresh_notifier(digest_state=ds)
+
+    # Not due yet (anchor just set)
+    check(not ds.should_post_digest(360), "Digest not due immediately on first run")
+
+    # Force due by backdating last post
+    ds._state["digest_anchor_at"] = "2020-01-01T00:00:00+00:00"
+    ds._state["last_digest_posted_at"] = "2020-01-01T00:00:00+00:00"
+    ds.save()
+
+    posted = []
+    n._post_to_slack = AsyncMock(side_effect=lambda msg, webhook_url=None: posted.append(msg) or True)
+    result = await n.post_customer_digest(ds, dry_run=False)
+    check(result, "Digest posted when due")
+    check(len(posted) == 1, "One digest Slack post")
+    check("All clear" in posted[0].get("text", "") or any(
+        "All clear" in str(b) for b in posted[0].get("blocks", [])
+    ), "Empty window produces all-clear message")
+    check(ds.event_count == 0, "Ledger cleared after successful digest")
+
+    # Record event, fail post, events preserved
+    ds.record_customer_post(
+        [make_finding(Severity.CRITICAL, FindingCategory.UNSCHEDULABLE, "ns/wl-retry")],
+        cluster_id="cluster-aaaa-1111",
+        cluster_name="prod-east",
+    )
+    ds._state["last_digest_posted_at"] = "2020-01-01T00:00:00+00:00"
+    ds.save()
+    n._post_to_slack = AsyncMock(return_value=False)
+    await n.post_customer_digest(ds, dry_run=False)
+    check(ds.event_count == 1, "Failed digest preserves ledger events")
+
+
+# ═══════════════════════════════════════════════════════════════════
 # RUNNER
 # ═══════════════════════════════════════════════════════════════════
 async def main():
@@ -500,6 +622,10 @@ async def main():
     await test_12_multi_cluster_isolation()
     await test_13_verdict_escalation_per_group()
     await test_14_slack_block_limits()
+    await test_15_digest_records_customer_only()
+    await test_16_digest_cross_cluster_sections()
+    await test_17_digest_times_within_cluster()
+    await test_18_digest_cadence_and_retry()
 
     print("\n" + "=" * 60)
     print(f"  RESULTS: {PASS_COUNT} passed, {FAIL_COUNT} failed")

@@ -22,6 +22,7 @@ from .config import (
     DISABLED_CATEGORIES,
     WatchdogConfig,
 )
+from .digest_state import DigestAggregation, DigestStateManager
 from .models import (
     DedupKey,
     EvaluationResult,
@@ -82,9 +83,15 @@ class Notifier:
     bypass all routing/buffering — they post immediately on their own channel.
     """
 
-    def __init__(self, config: WatchdogConfig, state: StateManager) -> None:
+    def __init__(
+        self,
+        config: WatchdogConfig,
+        state: StateManager,
+        digest_state: DigestStateManager | None = None,
+    ) -> None:
         self.config = config
         self.state = state
+        self.digest_state = digest_state
         self.webhook_url = config.slack.webhook_url
         self.internal_webhook_url = config.slack.internal_webhook_url
         self.dedup_minutes = config.slack.dedup_window_minutes
@@ -310,6 +317,7 @@ class Notifier:
             for key in self._dedup_keys.get(group_key, []):
                 self.state.record_notification(key)
             self.state.record_group_flush(group_key)
+            self._record_digest_if_customer_webhook(findings, webhook_url)
             self._reset_group(group_key)
             return
 
@@ -318,6 +326,7 @@ class Notifier:
             for key in self._dedup_keys.get(group_key, []):
                 self.state.record_notification(key)
             self.state.record_group_flush(group_key)
+            self._record_digest_if_customer_webhook(findings, webhook_url)
             self._reset_group(group_key)
             logger.info("Flush: group %s posted successfully, buffer cleared", group_key)
         else:
@@ -1357,6 +1366,182 @@ class Notifier:
             groups.setdefault(wl_name, []).append((f, ev))
         # Sort by count descending so worst offenders show first
         return dict(sorted(groups.items(), key=lambda kv: len(kv[1]), reverse=True))
+
+    def _is_customer_proactive_webhook(self, webhook_url: str | None) -> bool:
+        """True when the post landed on the customer proactive channel webhook."""
+        return bool(self.webhook_url) and webhook_url == self.webhook_url
+
+    def _record_digest_if_customer_webhook(
+        self,
+        findings: list[Finding],
+        webhook_url: str | None,
+    ) -> None:
+        """Append successfully posted customer-channel findings to the digest ledger."""
+        if not self.digest_state or not self._is_customer_proactive_webhook(webhook_url):
+            return
+        actionable = [f for f in findings if f.severity != Severity.INFO]
+        if not actionable:
+            return
+        self.digest_state.record_customer_post(
+            actionable,
+            cluster_id=self.config.cluster.cluster_id,
+            cluster_name=self.config.cluster.cluster_name,
+        )
+
+    async def post_customer_digest(
+        self,
+        digest_state: DigestStateManager,
+        dry_run: bool = False,
+    ) -> bool:
+        """Post the 6-hour digest to SLACK_DIGEST_WEBHOOK_URL if due.
+
+        Returns True if a digest was posted (or dry-run logged), False if skipped.
+        """
+        digest_url = self.config.slack.digest_webhook_url
+        cadence = self.config.slack.customer_digest_cadence_minutes
+        if not digest_url and not dry_run:
+            return False
+        if not digest_state.should_post_digest(cadence):
+            return False
+
+        agg = digest_state.aggregate_for_digest()
+        message = self._format_digest_message(agg)
+
+        if dry_run:
+            logger.info("[DRY RUN] Would post customer digest:\n%s", json.dumps(message, indent=2))
+            digest_state.record_digest_posted()
+            return True
+
+        posted = await self._post_to_slack(message, webhook_url=digest_url)
+        if posted:
+            digest_state.record_digest_posted()
+            logger.info(
+                "Customer digest posted (%d cluster(s), %d notification(s))",
+                agg.cluster_count,
+                agg.total_notifications,
+            )
+            return True
+
+        logger.warning(
+            "Customer digest post failed — %d event(s) preserved for retry",
+            digest_state.event_count,
+        )
+        return False
+
+    def _format_digest_message(self, agg: DigestAggregation) -> dict:
+        """Build a cluster-first digest Slack message."""
+        channel_label = self.config.slack.channel or "#cs-gripsecurity-proactive-alert"
+        window = f"{agg.window_start} – {agg.window_end}"
+        date_str = datetime.now(timezone.utc).strftime("%b %d, %Y")
+
+        if agg.total_notifications == 0:
+            blocks = [
+                {
+                    "type": "header",
+                    "text": {"type": "plain_text", "text": "✅ 6-Hour Alert Digest"},
+                },
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": (
+                            f"*Window:* {window} · {date_str}\n\n"
+                            f"All clear — no alerts were sent to {channel_label} "
+                            f"in the last 6 hours."
+                        ),
+                    },
+                },
+            ]
+            return {
+                "blocks": blocks,
+                "text": f"6-Hour Alert Digest · All clear · {date_str}",
+            }
+
+        blocks: list[dict] = [
+            {
+                "type": "header",
+                "text": {"type": "plain_text", "text": "📋 6-Hour Alert Digest"},
+            },
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"*Window:* {window} · {date_str}\n"
+                        f"*Summary:* {agg.cluster_count} cluster(s) · "
+                        f"{agg.total_notifications} notification(s) sent to {channel_label}"
+                    ),
+                },
+            },
+            {"type": "divider"},
+        ]
+
+        max_blocks = 48
+        clusters_shown = 0
+        clusters_truncated = 0
+
+        for cluster in agg.clusters:
+            if len(blocks) >= max_blocks:
+                clusters_truncated += 1
+                continue
+            short_id = cluster.cluster_id[:8] if cluster.cluster_id else "unknown"
+            blocks.append({
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"🖥 *Cluster:* {cluster.cluster_name} (`{short_id}`) · "
+                        f"{cluster.total_notifications} notification(s)"
+                    ),
+                },
+            })
+            clusters_shown += 1
+
+            for cat in cluster.categories:
+                if len(blocks) >= max_blocks:
+                    break
+                sev_emoji = SEVERITY_EMOJI.get(
+                    Severity(cat.severity), SEVERITY_EMOJI[Severity.WARNING]
+                )
+                rows = [[w.workload, str(w.times), w.last_seen] for w in cat.workloads]
+                table = self._make_table(["Workload", "Times", "Last seen"], rows)
+                blocks.append({
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"{sev_emoji} *{cat.label}*\n{table}",
+                    },
+                })
+
+            blocks.append({"type": "divider"})
+
+        if clusters_truncated:
+            blocks.append({
+                "type": "context",
+                "elements": [{
+                    "type": "mrkdwn",
+                    "text": (
+                        f"+{clusters_truncated} more cluster(s) omitted (Slack block limit) — "
+                        f"see {channel_label} for details"
+                    ),
+                }],
+            })
+
+        blocks.append({
+            "type": "context",
+            "elements": [{
+                "type": "mrkdwn",
+                "text": "Source: alerts actually posted to the proactive channel. Real-time alerts continue unchanged.",
+            }],
+        })
+
+        return {
+            "blocks": blocks[:50],
+            "text": (
+                f"6-Hour Alert Digest · {agg.cluster_count} cluster(s) · "
+                f"{agg.total_notifications} notification(s) · {date_str}"
+            ),
+        }
 
     async def _post_to_slack(self, message: dict, webhook_url: str | None = None) -> bool:
         """POST message to a Slack webhook with error handling.

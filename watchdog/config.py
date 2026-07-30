@@ -176,6 +176,14 @@ class SlackConfig:
     internal_channel: str = field(default_factory=lambda: os.getenv("SLACK_INTERNAL_CHANNEL", "#cs-gripsecurity-internal-alerts"))
     dedup_window_minutes: int = field(default_factory=lambda: int(os.getenv("SLACK_DEDUP_MINUTES", "30")))
     daily_summary_hour_utc: int = field(default_factory=lambda: int(os.getenv("SLACK_DAILY_SUMMARY_HOUR_UTC", "8")))
+    # 6-hour digest channel — consolidated summary of alerts posted to the
+    # customer proactive channel (SLACK_WEBHOOK_URL). Separate from real-time
+    # alerts; does not replace them.
+    digest_webhook_url: str = field(default_factory=lambda: os.getenv("SLACK_DIGEST_WEBHOOK_URL", ""))
+    digest_channel: str = field(default_factory=lambda: os.getenv("SLACK_DIGEST_CHANNEL", ""))
+    customer_digest_cadence_minutes: int = field(
+        default_factory=lambda: int(os.getenv("WATCHDOG_CUSTOMER_DIGEST_CADENCE_MINUTES", "360"))
+    )
 
 
 @dataclass(frozen=True)
@@ -382,3 +390,6 @@ class WatchdogConfig:
     # WEBHOOK_FAILURE, UNHEALTHY_DEPLOYMENT. Default 3 cycles × 5 min = 15 min,
     # matching pre-existing behavior. Set to 1 to post every cycle.
     notify_batch_cycles: int = field(default_factory=lambda: max(1, int(os.getenv("WATCHDOG_NOTIFY_BATCH_CYCLES", "3"))))
+    digest_state_file: str = field(
+        default_factory=lambda: os.getenv("WATCHDOG_DIGEST_STATE_FILE", "watchdog_digest_state.json")
+    )

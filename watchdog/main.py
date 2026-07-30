@@ -91,6 +91,7 @@ from .evaluator import Evaluator
 from .models import EvaluationResult, Finding, Severity, FindingCategory, SnapshotData, Verdict
 from .notifier import Notifier
 from .state import StateManager
+from .digest_state import DigestStateManager
 
 logger = logging.getLogger("watchdog")
 
@@ -290,9 +291,11 @@ class Watchdog:
         self,
         config: WatchdogConfig | None = None,
         force_tier: str | None = None,
+        digest_state: DigestStateManager | None = None,
     ) -> None:
         self.config = config or WatchdogConfig()
         self.force_tier = force_tier
+        self.digest_state = digest_state or DigestStateManager(self.config.digest_state_file)
         self.collector = Collector(self.config, force_tier=force_tier)
         self.evaluator = Evaluator(self.config)
         self.state = StateManager(
@@ -300,7 +303,7 @@ class Watchdog:
             self.config.rolling_window_size,
             interval_seconds=self.config.run_interval_seconds,
         )
-        self.notifier = Notifier(self.config, self.state)
+        self.notifier = Notifier(self.config, self.state, digest_state=self.digest_state)
         self._shutdown = False
 
     async def run_once(self, tier_report: bool = False) -> None:
@@ -849,6 +852,18 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+async def _post_customer_digest(
+    notifier: Notifier,
+    digest_state: DigestStateManager,
+    dry_run: bool,
+) -> None:
+    """Post the 6-hour digest once per watchdog cycle."""
+    try:
+        await notifier.post_customer_digest(digest_state, dry_run=dry_run)
+    except Exception as e:
+        logger.error("Customer digest failed: %s", e, exc_info=True)
+
+
 async def _run_multi_cluster(base_config: WatchdogConfig, args) -> None:
     """Resolve cluster IDs then run the pipeline for each cluster."""
     clusters = await _resolve_cluster_ids(base_config)
@@ -859,6 +874,9 @@ async def _run_multi_cluster(base_config: WatchdogConfig, args) -> None:
     is_multi = len(clusters) > 1
     if is_multi:
         logger.info("Multi-cluster mode: %d clusters", len(clusters))
+
+    digest_state = DigestStateManager(base_config.digest_state_file)
+    digest_notifier: Notifier | None = None
 
     for i, cl in enumerate(clusters):
         cid, cname = cl["id"], cl["name"]
@@ -874,7 +892,8 @@ async def _run_multi_cluster(base_config: WatchdogConfig, args) -> None:
             logger.info("── Cluster %d/%d: %s (%s) ──", i + 1, len(clusters), cname or cid[:8], cid)
 
         force_tier = getattr(args, "force_tier", None)
-        watchdog = Watchdog(cfg, force_tier=force_tier)
+        watchdog = Watchdog(cfg, force_tier=force_tier, digest_state=digest_state)
+        digest_notifier = watchdog.notifier
 
         if args.state_dump:
             watchdog.dump_state()
@@ -903,11 +922,19 @@ async def _run_multi_cluster(base_config: WatchdogConfig, args) -> None:
                 watchdog.state.save()
         else:
             # Continuous loop — run all clusters each cycle
-            await _run_multi_loop(base_config, clusters, args)
+            await _run_multi_loop(base_config, clusters, args, digest_state)
             return  # loop handles its own exit
 
+    if args.once and digest_notifier is not None:
+        await _post_customer_digest(digest_notifier, digest_state, dry_run=base_config.dry_run)
 
-async def _run_multi_loop(base_config: WatchdogConfig, clusters: list[dict], args) -> None:
+
+async def _run_multi_loop(
+    base_config: WatchdogConfig,
+    clusters: list[dict],
+    args,
+    digest_state: DigestStateManager | None = None,
+) -> None:
     """Continuous loop that processes all clusters each cycle.
 
     Persists Watchdog instances across cycles so each notifier's per-category
@@ -936,11 +963,12 @@ async def _run_multi_loop(base_config: WatchdogConfig, clusters: list[dict], arg
 
     # Pre-build Watchdog instances so buffer/counter persists across cycles
     force_tier = getattr(args, "force_tier", None)
+    digest_state = digest_state or DigestStateManager(base_config.digest_state_file)
     watchdogs: dict[str, Watchdog] = {}
     for cl in clusters:
         cid, cname = cl["id"], cl["name"]
         cfg = _config_for_cluster(base_config, cid, cname)
-        watchdogs[cid] = Watchdog(cfg, force_tier=force_tier)
+        watchdogs[cid] = Watchdog(cfg, force_tier=force_tier, digest_state=digest_state)
 
     while not shutdown:
         for i, cl in enumerate(clusters):
@@ -966,6 +994,14 @@ async def _run_multi_loop(base_config: WatchdogConfig, clusters: list[dict], arg
                     )
                 except Exception:
                     logger.error("Failed to send app error alert for cluster %s", cid)
+
+        # Digest runs once per full multi-cluster cycle (not per cluster)
+        if watchdogs:
+            await _post_customer_digest(
+                next(iter(watchdogs.values())).notifier,
+                digest_state,
+                dry_run=base_config.dry_run,
+            )
 
         for _ in range(base_config.run_interval_seconds):
             if shutdown:

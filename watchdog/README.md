@@ -56,6 +56,10 @@ Findings route to one of two Slack webhooks with a per-category cadence, configu
 
 Each route group buffers and flushes independently — a group only posts once its own cadence has elapsed (`StateManager.should_flush_group`), regardless of other groups' timers. If `SLACK_INTERNAL_WEBHOOK_URL` is unset, internal alerts fall back to the customer webhook (with a warning) rather than being silently dropped. Admin alerts (`notify_app_error`, app execution failures) always bypass routing entirely.
 
+### 6-hour customer digest
+
+When `SLACK_DIGEST_WEBHOOK_URL` is set, the watchdog posts **one consolidated digest every 6 hours** to a separate Slack channel. The digest summarizes alerts that were **actually posted** to the customer proactive channel (`SLACK_WEBHOOK_URL`) during that window — grouped **cluster-first**, then by alert category and workload (with occurrence counts). Real-time alerts to the proactive channel are unchanged. If nothing was sent in the window, the digest posts an "All clear" message.
+
 ## Project Structure
 
 ```
@@ -123,6 +127,10 @@ pip install -r watchdog/requirements.txt
 | `SLACK_WEBHOOK_URL` | Yes | Slack incoming webhook (customer findings channel) |
 | `SLACK_INTERNAL_WEBHOOK_URL` | No | Slack webhook for internal-only findings (OOMKill, absurd recommendations, agent restarts, cascading scaling) — `#cs-gripsecurity-internal-alerts`. Falls back to `SLACK_WEBHOOK_URL` if unset |
 | `SLACK_ADMIN_WEBHOOK_URL` | No | Slack webhook for app execution failures (admin channel) |
+| `SLACK_DIGEST_WEBHOOK_URL` | No | Slack webhook for the 6-hour customer alert digest (quieter channel). If unset, digest is disabled |
+| `SLACK_DIGEST_CHANNEL` | No | Label for the digest channel (webhook binds channel server-side) |
+| `WATCHDOG_CUSTOMER_DIGEST_CADENCE_MINUTES` | No | Digest interval in minutes (default: `360` = 6 hours) |
+| `WATCHDOG_DIGEST_STATE_FILE` | No | Global ledger for digest events (default: `watchdog_digest_state.json`) |
 | `WATCHDOG_CLUSTER_ID` | No | Single cluster UUID |
 | `WATCHDOG_CLUSTER_IDS` | No | Comma-separated cluster UUIDs (multi-cluster) |
 | `WATCHDOG_MODEL` | No | LLM model (default: `minimax-m2.7`) |
