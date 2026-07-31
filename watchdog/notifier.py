@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 import httpx
@@ -36,7 +36,7 @@ from .state import StateManager
 
 logger = logging.getLogger("watchdog.notifier")
 
-CONSOLE_BASE = "https://console.cast.ai/automation/external-clusters"
+CONSOLE_BASE = "https://console.cast.ai/external-clusters"
 
 # Slack message size limit (3000 chars for text blocks)
 SLACK_TEXT_LIMIT = 2900
@@ -387,29 +387,18 @@ class Notifier:
         cid = self.config.cluster.cluster_id
         org = self.config.castai.organization_id
         if cid and org:
-            return f"{CONSOLE_BASE}/{cid}/overview?{urlencode({'org': org})}"
+            return f"{CONSOLE_BASE}/{cid}/dashboard?{urlencode({'org': org})}"
         return ""
 
-    def _workload_console_link(
-        self,
-        woop_id: str | None = None,
-        *,
-        chart_from: str | None = None,
-        chart_to: str | None = None,
-    ) -> str:
+    def _workload_console_link(self, woop_id: str | None = None) -> str:
         """Deep-link to a workload in the CAST AI console."""
         cid = self.config.cluster.cluster_id
         org = self.config.castai.organization_id
         if not (cid and org and woop_id):
             return self._console_link()
-        params: dict[str, str] = {"org": org}
-        if chart_from and chart_to:
-            params["rightsizing_chart_timezone"] = "UTC"
-            params["rightsizing_chart_from"] = chart_from
-            params["rightsizing_chart_to"] = chart_to
         return (
             f"{CONSOLE_BASE}/{cid}/workload-optimization/workloads/{woop_id}"
-            f"?{urlencode(params)}"
+            f"?{urlencode({'org': org})}"
         )
 
     @staticmethod
@@ -421,26 +410,12 @@ class Notifier:
 
     def _analysis_line(self, finding: Finding, ev: dict | None = None) -> str:
         """Render one analysis bullet with a clickable console link when available."""
-        ev = ev if isinstance(ev, dict) else {}
         wl = finding.workload
-        woop_id = ev.get("woop_id") or ""
 
-        if wl in ("cluster-level", "org-level"):
-            link = self._console_link()
-            label = "cluster"
-        elif woop_id:
-            link = self._workload_console_link(woop_id)
-            if finding.category == FindingCategory.MEMORY_LEAK:
-                now = datetime.now(timezone.utc)
-                link = self._workload_console_link(
-                    woop_id,
-                    chart_from=(now - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
-                    chart_to=now.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
-                )
-            label = wl
-        else:
-            link = self._console_link()
-            label = wl
+        # Use cluster dashboard links in analysis bullets — short URLs avoid
+        # Slack block truncation that breaks mrkdwn link syntax mid-URL.
+        link = self._console_link()
+        label = "cluster" if wl in ("cluster-level", "org-level") else wl
 
         return f"• {self._slack_link(link, label)}: {finding.what}"
 

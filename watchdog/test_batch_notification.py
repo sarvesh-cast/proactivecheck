@@ -615,26 +615,20 @@ async def test_19_console_links_encoded():
 
     cluster_url = n._console_link()
     check(
-        cluster_url.startswith(f"{CONSOLE_BASE}/83479dcd"),
-        f"Cluster link uses automation path (got {cluster_url[:80]})",
+        cluster_url == (
+            "https://console.cast.ai/external-clusters/83479dcd-da21-46ce-9bcd-e6e7019492a6"
+            "/dashboard?org=a31775a4-dfd0-4645-b1af-2e2c2605bbed"
+        ),
+        f"Cluster link uses dashboard path (got {cluster_url})",
     )
     check("org=a31775a4" in cluster_url, "Cluster link uses org= query param")
+    check("/automation/" not in cluster_url, "Cluster link avoids /automation/ prefix")
     check("organizationId=" not in cluster_url, "Cluster link avoids legacy organizationId param")
 
-    wl_url = n._workload_console_link(
-        "3c6445bb-dbc3-40bf-936f-131f5ae9cbab",
-        chart_from="2026-07-30T08:05:00.000Z",
-        chart_to="2026-07-30T19:00:00.000Z",
-    )
+    wl_url = n._workload_console_link("3c6445bb-dbc3-40bf-936f-131f5ae9cbab")
     check("/workload-optimization/workloads/" in wl_url, "Workload deep link present")
-    check(
-        "rightsizing_chart_timezone=UTC" in wl_url,
-        "Chart timezone uses UTC (no unencoded slash)",
-    )
-    check(
-        "America/Los_Angeles" not in wl_url,
-        "Broken timezone literal not present",
-    )
+    check("/automation/" not in wl_url, "Workload link avoids /automation/ prefix")
+    check("rightsizing_chart" not in wl_url, "Workload link omits long chart params")
 
     finding = make_finding(
         Severity.WARNING,
