@@ -642,6 +642,37 @@ async def test_19_console_links_encoded():
 
 
 # ═══════════════════════════════════════════════════════════════════
+# TEST 20: Oversized sections split without breaking Slack links
+# ═══════════════════════════════════════════════════════════════════
+async def test_20_section_split_avoids_broken_links():
+    print("\n═══ TEST 20: Section split preserves mrkdwn links ═══")
+    os.environ["WATCHDOG_CLUSTER_ID"] = "4e48ada8-9193-4832-bf79-4eaf086259f9"
+    os.environ["CASTAI_ORG_ID"] = "a31775a4-dfd0-4645-b1af-2e2c2605bbed"
+    n, _ = fresh_notifier()
+
+    link = n._console_link()
+    causes = [
+        f"• <{link}|monitoring/grafana-prod-eu-1-alloy-metrics>: Memory request increasing (+8.8%)",
+        f"• <{link}|gentwo/hasura>: Memory request increasing (+10.1%)",
+        f"• <{link}|pureip/backend>: Memory request increasing (+12.3%)",
+        f"• <{link}|gentwo/backend>: Memory request increasing (+15.0%)",
+        f"• <{link}|kube-system/cilium>: Memory request increasing (+33.6%)",
+        f"• <{link}|umbrella/prometheus-k8s-metrics-collector-prometheus>: Memory request increasing (+6.5%)",
+    ]
+    table = "```\n" + ("Workload │ Kind\n" + "x" * 2000) + "\n```"
+    section = f"*Memory Leak*\n{table}{n._ANALYSIS_MARKER}" + "\n".join(causes)
+
+    parts = n._section_to_blocks(section)
+    check(len(parts) >= 2, f"Oversized section split into {len(parts)} blocks")
+    combined = "".join(parts)
+    check("<" not in combined or combined.count("<") == combined.count(">"),
+          "No unclosed Slack link markers after split")
+    check("automation/" not in combined, "No automation prefix in links")
+    check(all("…truncated" not in p or p.count("<") == p.count(">") for p in parts),
+          "Truncation does not leave broken link syntax")
+
+
+# ═══════════════════════════════════════════════════════════════════
 # RUNNER
 # ═══════════════════════════════════════════════════════════════════
 async def main():
@@ -664,6 +695,7 @@ async def main():
     await test_17_digest_times_within_cluster()
     await test_18_digest_cadence_and_retry()
     await test_19_console_links_encoded()
+    await test_20_section_split_avoids_broken_links()
 
     print("\n" + "=" * 60)
     print(f"  RESULTS: {PASS_COUNT} passed, {FAIL_COUNT} failed")

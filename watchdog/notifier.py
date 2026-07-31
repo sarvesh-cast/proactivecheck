@@ -408,6 +408,63 @@ class Notifier:
             return f"`{label}`"
         return f"<{url}|{label}>"
 
+    _ANALYSIS_MARKER = "\n*Analysis:*\n"
+
+    def _section_to_blocks(self, text: str) -> list[str]:
+        """Split an oversized section into Slack-safe chunks without breaking links."""
+        if len(text) <= SLACK_TEXT_LIMIT:
+            return [text]
+
+        if self._ANALYSIS_MARKER not in text:
+            # No analysis subsection — truncate at last complete line
+            return [self._truncate_at_line(text, SLACK_TEXT_LIMIT)]
+
+        table_part, analysis_part = text.split(self._ANALYSIS_MARKER, 1)
+        blocks: list[str] = []
+
+        if table_part.strip():
+            if len(table_part) > SLACK_TEXT_LIMIT:
+                table_part = self._truncate_at_line(table_part, SLACK_TEXT_LIMIT)
+            blocks.append(table_part)
+
+        cause_lines = [ln for ln in analysis_part.split("\n") if ln.strip()]
+        if not cause_lines:
+            return blocks or [self._truncate_at_line(text, SLACK_TEXT_LIMIT)]
+
+        header = "*Analysis:*"
+        fitted: list[str] = []
+        for i, line in enumerate(cause_lines):
+            body = header + "\n" + "\n".join(fitted + [line])
+            if len(body) > SLACK_TEXT_LIMIT:
+                remaining = len(cause_lines) - i
+                if remaining > 0:
+                    fitted.append(
+                        f"_+{remaining} more finding(s) — use Console link below_"
+                    )
+                break
+            fitted.append(line)
+
+        if fitted:
+            blocks.append(header + "\n" + "\n".join(fitted))
+        return blocks or [self._truncate_at_line(text, SLACK_TEXT_LIMIT)]
+
+    @staticmethod
+    def _truncate_at_line(text: str, limit: int) -> str:
+        """Truncate at a line boundary, never mid-Slack-link."""
+        suffix = "\n_…truncated_"
+        if len(text) <= limit:
+            return text
+        cut = text[: limit - len(suffix)]
+        last_nl = cut.rfind("\n")
+        if last_nl > 0:
+            cut = cut[:last_nl]
+        # Drop a partial mrkdwn link if the cut left '<' unclosed
+        if cut.count("<") > cut.count(">"):
+            last_bullet = cut.rfind("\n• ")
+            if last_bullet > 0:
+                cut = cut[:last_bullet]
+        return cut + suffix
+
     def _analysis_line(self, finding: Finding, ev: dict | None = None) -> str:
         """Render one analysis bullet with a clickable console link when available."""
         wl = finding.workload
@@ -605,13 +662,13 @@ class Notifier:
             # Slack limit: 50 blocks per message. Reserve 5 for header/summary/divider/footer.
             max_finding_blocks = 45
             for i in range(0, min(len(rows), max_finding_blocks)):
-                text = rows[i]
-                if len(text) > SLACK_TEXT_LIMIT:
-                    text = text[:SLACK_TEXT_LIMIT - 20] + "\n_...truncated_"
-                blocks.append({
-                    "type": "section",
-                    "text": {"type": "mrkdwn", "text": text},
-                })
+                for part in self._section_to_blocks(rows[i]):
+                    if len(part) > SLACK_TEXT_LIMIT:
+                        part = self._truncate_at_line(part, SLACK_TEXT_LIMIT)
+                    blocks.append({
+                        "type": "section",
+                        "text": {"type": "mrkdwn", "text": part},
+                    })
             if len(rows) > max_finding_blocks:
                 blocks.append({
                     "type": "context",
@@ -1259,8 +1316,10 @@ class Notifier:
             causes.append(self._analysis_line(f, ev))
 
         table = self._make_table(["Workload", "Kind", "WOOP", "Current", "Growth", "Trend (MiB)"], rows)
-        cause_text = "\n".join(causes[:5])
-        return f"{header}{table}\n*Analysis:*\n{cause_text}"
+        cause_text = "\n".join(causes)
+        if len(findings) > 15:
+            cause_text += f"\n_+{len(findings) - 15} more in table above_"
+        return f"{header}{table}{self._ANALYSIS_MARKER}{cause_text}"
 
     def _render_cascading_table(
         self, sev_emoji: str, cluster: str, findings: list[Finding],
