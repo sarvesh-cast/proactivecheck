@@ -465,6 +465,7 @@ class Evaluator:
         """
         mgmt_map = snapshot.woop_management_map
         kind_map = snapshot.workload_kind_map
+        id_map = snapshot.woop_workload_id_map
 
         for f in findings:
             wl = f.workload
@@ -476,6 +477,7 @@ class Evaluator:
             if woop_status is None:
                 woop_status = "UNMANAGED"
             wl_kind = kind_map.get(wl, "")
+            woop_id = id_map.get(wl, "")
 
             # Inject into evidence JSON
             try:
@@ -484,11 +486,15 @@ class Evaluator:
                     ev["woop_status"] = woop_status
                     if wl_kind:
                         ev["workload_kind"] = wl_kind
+                    if woop_id:
+                        ev["woop_id"] = woop_id
                     f.evidence = json.dumps(ev)
                 elif isinstance(ev, list) and ev and isinstance(ev[0], dict):
                     ev[0]["woop_status"] = woop_status
                     if wl_kind:
                         ev[0]["workload_kind"] = wl_kind
+                    if woop_id:
+                        ev[0]["woop_id"] = woop_id
                     f.evidence = json.dumps(ev)
             except (json.JSONDecodeError, TypeError):
                 pass  # evidence is plain text — skip enrichment

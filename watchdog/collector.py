@@ -1509,6 +1509,9 @@ result = {{"mismatches": mm, "absurd": ab, "data_gaps": dg, "summary": su, "rec_
             kind = meta.get("kind", "")
             if kind:
                 snapshot.workload_kind_map[wl_key] = kind
+            woop_id = meta.get("woop_id", "")
+            if woop_id:
+                snapshot.woop_workload_id_map[wl_key] = woop_id
 
         # Supplement kind_map from pod ownerReferences (catches workloads not in WOOP)
         # Also reused below for memory metrics
@@ -1533,8 +1536,9 @@ result = {{"mismatches": mm, "absurd": ab, "data_gaps": dg, "summary": su, "rec_
                         break
 
         logger.info(
-            "Workload metadata maps: woop_mgmt=%d, kind=%d",
+            "Workload metadata maps: woop_mgmt=%d, kind=%d, woop_ids=%d",
             len(snapshot.woop_management_map), len(snapshot.workload_kind_map),
+            len(snapshot.woop_workload_id_map),
         )
 
         # ── Memory metrics from podmetricsList ──
@@ -1639,6 +1643,7 @@ result = {{"mismatches": mm, "absurd": ab, "data_gaps": dg, "summary": su, "rec_
                 "rec_status": rec_status,
                 "kind": wl.get("kind") or wl.get("workloadKind") or "",
                 "containers": wl.get("containers", []),
+                "woop_id": wl.get("id") or wl.get("workloadId") or "",
             }
 
         logger.info("WOOP mgmt map: %d workloads fetched via API", len(mgmt_map))

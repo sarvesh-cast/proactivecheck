@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
 
 import httpx
 
@@ -34,6 +35,8 @@ from .models import (
 from .state import StateManager
 
 logger = logging.getLogger("watchdog.notifier")
+
+CONSOLE_BASE = "https://console.cast.ai/automation/external-clusters"
 
 # Slack message size limit (3000 chars for text blocks)
 SLACK_TEXT_LIMIT = 2900
@@ -384,8 +387,62 @@ class Notifier:
         cid = self.config.cluster.cluster_id
         org = self.config.castai.organization_id
         if cid and org:
-            return f"https://console.cast.ai/external-clusters/{cid}/overview?organizationId={org}"
+            return f"{CONSOLE_BASE}/{cid}/overview?{urlencode({'org': org})}"
         return ""
+
+    def _workload_console_link(
+        self,
+        woop_id: str | None = None,
+        *,
+        chart_from: str | None = None,
+        chart_to: str | None = None,
+    ) -> str:
+        """Deep-link to a workload in the CAST AI console."""
+        cid = self.config.cluster.cluster_id
+        org = self.config.castai.organization_id
+        if not (cid and org and woop_id):
+            return self._console_link()
+        params: dict[str, str] = {"org": org}
+        if chart_from and chart_to:
+            params["rightsizing_chart_timezone"] = "UTC"
+            params["rightsizing_chart_from"] = chart_from
+            params["rightsizing_chart_to"] = chart_to
+        return (
+            f"{CONSOLE_BASE}/{cid}/workload-optimization/workloads/{woop_id}"
+            f"?{urlencode(params)}"
+        )
+
+    @staticmethod
+    def _slack_link(url: str, label: str) -> str:
+        """Format a Slack mrkdwn hyperlink (required for URLs with query params)."""
+        if not url:
+            return f"`{label}`"
+        return f"<{url}|{label}>"
+
+    def _analysis_line(self, finding: Finding, ev: dict | None = None) -> str:
+        """Render one analysis bullet with a clickable console link when available."""
+        ev = ev if isinstance(ev, dict) else {}
+        wl = finding.workload
+        woop_id = ev.get("woop_id") or ""
+
+        if wl in ("cluster-level", "org-level"):
+            link = self._console_link()
+            label = "cluster"
+        elif woop_id:
+            link = self._workload_console_link(woop_id)
+            if finding.category == FindingCategory.MEMORY_LEAK:
+                now = datetime.now(timezone.utc)
+                link = self._workload_console_link(
+                    woop_id,
+                    chart_from=(now - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    chart_to=now.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                )
+            label = wl
+        else:
+            link = self._console_link()
+            label = wl
+
+        return f"• {self._slack_link(link, label)}: {finding.what}"
 
     async def _post_daily_summary(
         self, result: EvaluationResult, dry_run: bool
@@ -989,7 +1046,7 @@ class Notifier:
 
             # Trend finding (cluster-level, no pod data) — skip table row
             if ev.get("is_trend"):
-                causes.append(f"• {f.what}")
+                causes.append(self._analysis_line(f, ev if isinstance(ev, dict) else {}))
                 continue
 
             # OOM rate: prefer _oom_rate_1h (computed by evaluator),
@@ -1031,7 +1088,7 @@ class Notifier:
                 restarts,
                 context,
             ])
-            causes.append(f"• `{f.workload}`: {f.what}")
+            causes.append(self._analysis_line(f, ev))
 
         table = self._make_table(
             ["Workload", "Kind", "WOOP", "Container", "OOMs/1h", "Limit → Rec"],
@@ -1095,7 +1152,7 @@ class Notifier:
             pod_label = f"{ns}/{name}" if ns and name else f.workload
             reason = ev.get("reason", ev.get("message", ""))
             rows.append([pod_label, reason or "(no reason recorded)"])
-            causes.append(f"• `{f.workload}`: {f.what}")
+            causes.append(self._analysis_line(f, ev))
 
         table = self._make_table(["Pod", "Reason"], rows)
         cause_text = "\n".join(causes[:5])
@@ -1150,7 +1207,7 @@ class Notifier:
                 rows.append([f.workload, "-", "-", f"{restarts_hr}/hr"])
             else:
                 rows.append([f.workload, "?", "?", "?"])
-            causes.append(f"• {f.what}")
+            causes.append(self._analysis_line(f, ev if isinstance(ev, dict) else {}))
 
         table = self._make_table(["Pod", "Phase", "Restarts", "Rate"], rows)
         cause_text = "\n".join(causes[:3])
@@ -1224,7 +1281,7 @@ class Notifier:
                 f"+{growth}%" if isinstance(growth, (int, float)) else str(growth),
                 trend_str,
             ])
-            causes.append(f"• `{wl}`: {f.what}")
+            causes.append(self._analysis_line(f, ev))
 
         table = self._make_table(["Workload", "Kind", "WOOP", "Current", "Growth", "Trend (MiB)"], rows)
         cause_text = "\n".join(causes[:5])
@@ -1248,7 +1305,7 @@ class Notifier:
                 str(ev.get("total_pods", "?")),
                 f"{ev.get('pod_count_delta_pct', '?')}%",
             ])
-            causes.append(f"• {f.what}")
+            causes.append(self._analysis_line(f, ev))
 
         table = self._make_table(["Nodes", "Node Δ%", "Pods", "Pod Δ%"], rows)
         cause_text = "\n".join(causes[:3])
@@ -1281,7 +1338,7 @@ class Notifier:
                 rows.append([wl_short, str(error_msg)])
             else:
                 rows.append([f.workload, "-"])
-            causes.append(f"• {f.what}")
+            causes.append(self._analysis_line(f, ev if isinstance(ev, dict) else {}))
 
         col1 = "Signal" if has_signal_type else "Workload"
         col2 = "Detail" if has_signal_type else "Error"
@@ -1323,7 +1380,7 @@ class Notifier:
                     rows.append([label, str(p.get("desired", "?")), str(p.get("ready", "?")), str(p.get("available", "?"))])
             else:
                 rows.append([f.workload, "?", "?", "?"])
-            causes.append(f"• `{f.workload}`: {f.what}")
+            causes.append(self._analysis_line(f, ev))
 
         table = self._make_table(["Deployment", "Desired", "Ready", "Available"], rows) if rows else ""
         if len(findings) > 15:

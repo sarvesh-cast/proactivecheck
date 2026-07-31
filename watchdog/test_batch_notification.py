@@ -45,7 +45,7 @@ from watchdog.models import (
     Severity,
     Verdict,
 )
-from watchdog.notifier import Notifier
+from watchdog.notifier import CONSOLE_BASE, Notifier
 from watchdog.state import StateManager
 
 logging.basicConfig(level=logging.ERROR, stream=sys.stderr)
@@ -605,6 +605,49 @@ async def test_18_digest_cadence_and_retry():
 
 
 # ═══════════════════════════════════════════════════════════════════
+# TEST 19: Console links use encoded query params (Slack-safe)
+# ═══════════════════════════════════════════════════════════════════
+async def test_19_console_links_encoded():
+    print("\n═══ TEST 19: Console links encoded for Slack ═══")
+    os.environ["WATCHDOG_CLUSTER_ID"] = "83479dcd-da21-46ce-9bcd-e6e7019492a6"
+    os.environ["CASTAI_ORG_ID"] = "a31775a4-dfd0-4645-b1af-2e2c2605bbed"
+    n, _ = fresh_notifier()
+
+    cluster_url = n._console_link()
+    check(
+        cluster_url.startswith(f"{CONSOLE_BASE}/83479dcd"),
+        f"Cluster link uses automation path (got {cluster_url[:80]})",
+    )
+    check("org=a31775a4" in cluster_url, "Cluster link uses org= query param")
+    check("organizationId=" not in cluster_url, "Cluster link avoids legacy organizationId param")
+
+    wl_url = n._workload_console_link(
+        "3c6445bb-dbc3-40bf-936f-131f5ae9cbab",
+        chart_from="2026-07-30T08:05:00.000Z",
+        chart_to="2026-07-30T19:00:00.000Z",
+    )
+    check("/workload-optimization/workloads/" in wl_url, "Workload deep link present")
+    check(
+        "rightsizing_chart_timezone=UTC" in wl_url,
+        "Chart timezone uses UTC (no unencoded slash)",
+    )
+    check(
+        "America/Los_Angeles" not in wl_url,
+        "Broken timezone literal not present",
+    )
+
+    finding = make_finding(
+        Severity.WARNING,
+        FindingCategory.MEMORY_LEAK,
+        "monitoring/grafana-dev-us-1-alloy-logs",
+        evidence=json.dumps({"woop_id": "3c6445bb-dbc3-40bf-936f-131f5ae9cbab"}),
+    )
+    line = n._analysis_line(finding, json.loads(finding.evidence))
+    check(line.startswith("• <http"), f"Analysis line uses Slack mrkdwn link (got {line[:60]})")
+    check("|monitoring/grafana" in line, "Analysis line includes linked workload label")
+
+
+# ═══════════════════════════════════════════════════════════════════
 # RUNNER
 # ═══════════════════════════════════════════════════════════════════
 async def main():
@@ -626,6 +669,7 @@ async def main():
     await test_16_digest_cross_cluster_sections()
     await test_17_digest_times_within_cluster()
     await test_18_digest_cadence_and_retry()
+    await test_19_console_links_encoded()
 
     print("\n" + "=" * 60)
     print(f"  RESULTS: {PASS_COUNT} passed, {FAIL_COUNT} failed")
