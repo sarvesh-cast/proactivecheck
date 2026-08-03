@@ -625,20 +625,39 @@ async def test_19_console_links_encoded():
     check("/automation/" not in cluster_url, "Cluster link avoids /automation/ prefix")
     check("organizationId=" not in cluster_url, "Cluster link avoids legacy organizationId param")
 
-    wl_url = n._workload_console_link("3c6445bb-dbc3-40bf-936f-131f5ae9cbab")
-    check("/workload-optimization/workloads/" in wl_url, "Workload deep link present")
+    wl_url = n._workload_console_link("777e5487-119f-4542-b37c-11964456300d")
+    check(
+        wl_url == (
+            "https://console.cast.ai/external-clusters/83479dcd-da21-46ce-9bcd-e6e7019492a6"
+            "/workload-optimization/workloads/777e5487-119f-4542-b37c-11964456300d"
+            "?org=a31775a4-dfd0-4645-b1af-2e2c2605bbed"
+        ),
+        f"Workload link uses cluster id + workload id + org (got {wl_url})",
+    )
     check("/automation/" not in wl_url, "Workload link avoids /automation/ prefix")
     check("rightsizing_chart" not in wl_url, "Workload link omits long chart params")
+    check("/dashboard" not in wl_url, "Workload link is not the cluster dashboard")
 
     finding = make_finding(
         Severity.WARNING,
         FindingCategory.MEMORY_LEAK,
         "monitoring/grafana-dev-us-1-alloy-logs",
-        evidence=json.dumps({"woop_id": "3c6445bb-dbc3-40bf-936f-131f5ae9cbab"}),
+        evidence=json.dumps({"woop_id": "777e5487-119f-4542-b37c-11964456300d"}),
     )
     line = n._analysis_line(finding, json.loads(finding.evidence))
     check(line.startswith("• <http"), f"Analysis line uses Slack mrkdwn link (got {line[:60]})")
     check("|monitoring/grafana" in line, "Analysis line includes linked workload label")
+    check("/workload-optimization/workloads/777e5487" in line, "Analysis links to workload page")
+    check("/dashboard" not in line, "Analysis does not use dashboard URL")
+
+    no_id = make_finding(
+        Severity.WARNING,
+        FindingCategory.MEMORY_LEAK,
+        "airbyte/replication-job-262-attempt-0",
+        evidence=json.dumps({}),
+    )
+    plain = n._analysis_line(no_id, {})
+    check(plain.startswith("• `airbyte/"), f"No woop_id → plain backticks (got {plain[:50]})")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -650,14 +669,15 @@ async def test_20_section_split_avoids_broken_links():
     os.environ["CASTAI_ORG_ID"] = "a31775a4-dfd0-4645-b1af-2e2c2605bbed"
     n, _ = fresh_notifier()
 
-    link = n._console_link()
+    wl_id = "777e5487-119f-4542-b37c-11964456300d"
+    wl_link = n._workload_console_link(wl_id)
     causes = [
-        f"• <{link}|monitoring/grafana-prod-eu-1-alloy-metrics>: Memory request increasing (+8.8%)",
-        f"• <{link}|gentwo/hasura>: Memory request increasing (+10.1%)",
-        f"• <{link}|pureip/backend>: Memory request increasing (+12.3%)",
-        f"• <{link}|gentwo/backend>: Memory request increasing (+15.0%)",
-        f"• <{link}|kube-system/cilium>: Memory request increasing (+33.6%)",
-        f"• <{link}|umbrella/prometheus-k8s-metrics-collector-prometheus>: Memory request increasing (+6.5%)",
+        f"• <{wl_link}|retool/retool>: Memory request increasing (+97.1%)",
+        f"• <{wl_link}|outline/outline>: Memory request increasing (+33.8%)",
+        f"• <{wl_link}|airbyte/airbyte-server>: Memory request increasing (+11.7%)",
+        f"• <{wl_link}|default/grip-saaspicious>: Memory request increasing (+25.5%)",
+        f"• <{wl_link}|argocd/argocd-application-controller>: Memory request increasing (+15.5%)",
+        f"• <{wl_link}|data/activities-dbt-worker>: Memory request increasing (+73.0%)",
     ]
     table = "```\n" + ("Workload │ Kind\n" + "x" * 2000) + "\n```"
     section = f"*Memory Leak*\n{table}{n._ANALYSIS_MARKER}" + "\n".join(causes)

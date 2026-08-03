@@ -466,15 +466,23 @@ class Notifier:
         return cut + suffix
 
     def _analysis_line(self, finding: Finding, ev: dict | None = None) -> str:
-        """Render one analysis bullet with a clickable console link when available."""
+        """Render one analysis bullet with a workload deep-link when WOOP id is known."""
         wl = finding.workload
+        if isinstance(ev, list):
+            ev = ev[0] if ev and isinstance(ev[0], dict) else {}
+        elif not isinstance(ev, dict):
+            ev = {}
 
-        # Use cluster dashboard links in analysis bullets — short URLs avoid
-        # Slack block truncation that breaks mrkdwn link syntax mid-URL.
-        link = self._console_link()
-        label = "cluster" if wl in ("cluster-level", "org-level") else wl
+        if wl in ("cluster-level", "org-level"):
+            return f"• {self._slack_link(self._console_link(), 'cluster')}: {finding.what}"
 
-        return f"• {self._slack_link(link, label)}: {finding.what}"
+        woop_id = ev.get("woop_id") or ""
+        if woop_id:
+            link = self._workload_console_link(woop_id)
+            return f"• {self._slack_link(link, wl)}: {finding.what}"
+
+        # UNMANAGED / unknown workloads have no WOOP UUID — plain label, no link
+        return f"• `{wl}`: {finding.what}"
 
     async def _post_daily_summary(
         self, result: EvaluationResult, dry_run: bool
