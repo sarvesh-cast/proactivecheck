@@ -40,6 +40,12 @@ CONSOLE_BASE = "https://console.cast.ai/external-clusters"
 
 # Slack message size limit (3000 chars for text blocks)
 SLACK_TEXT_LIMIT = 2900
+SLACK_BLOCK_LIMIT = 50
+SLACK_HEADER_TEXT_LIMIT = 150
+# Digest-specific caps — keep each section block under Slack's 3000-char limit
+DIGEST_MAX_CLUSTERS = 12
+DIGEST_MAX_CATEGORIES_PER_CLUSTER = 5
+DIGEST_MAX_WORKLOADS_PER_CATEGORY = 8
 
 # Verdict → emoji mapping
 VERDICT_EMOJI = {
@@ -464,6 +470,47 @@ class Notifier:
             if last_bullet > 0:
                 cut = cut[:last_bullet]
         return cut + suffix
+
+    @staticmethod
+    def _sanitize_slack_message(message: dict) -> dict:
+        """Ensure blocks comply with Slack incoming-webhook limits."""
+        blocks = message.get("blocks", [])
+        safe: list[dict] = []
+        for block in blocks[:SLACK_BLOCK_LIMIT]:
+            btype = block.get("type")
+            if btype == "header":
+                text_obj = block.get("text", {})
+                text = text_obj.get("text", "")
+                if len(text) > SLACK_HEADER_TEXT_LIMIT:
+                    block = {
+                        **block,
+                        "text": {**text_obj, "text": text[: SLACK_HEADER_TEXT_LIMIT - 1] + "…"},
+                    }
+            elif btype == "section":
+                text_obj = block.get("text", {})
+                if text_obj.get("type") == "mrkdwn":
+                    text = text_obj.get("text", "")
+                    if len(text) > SLACK_TEXT_LIMIT:
+                        block = {
+                            **block,
+                            "text": {
+                                **text_obj,
+                                "text": Notifier._truncate_at_line(text, SLACK_TEXT_LIMIT),
+                            },
+                        }
+            elif btype == "context":
+                elements = []
+                for el in block.get("elements", []):
+                    if el.get("type") == "mrkdwn":
+                        text = el.get("text", "")
+                        if len(text) > SLACK_TEXT_LIMIT:
+                            el = {**el, "text": text[: SLACK_TEXT_LIMIT - 1] + "…"}
+                    elements.append(el)
+                block = {**block, "elements": elements}
+            safe.append(block)
+        out = dict(message)
+        out["blocks"] = safe
+        return out
 
     def _analysis_line(self, finding: Finding, ev: dict | None = None) -> str:
         """Render one analysis bullet with a workload deep-link when WOOP id is known."""
@@ -1504,7 +1551,7 @@ class Notifier:
             return False
 
         agg = digest_state.aggregate_for_digest()
-        message = self._format_digest_message(agg)
+        message = self._sanitize_slack_message(self._format_digest_message(agg))
 
         if dry_run:
             logger.info("[DRY RUN] Would post customer digest:\n%s", json.dumps(message, indent=2))
@@ -1575,12 +1622,12 @@ class Notifier:
             {"type": "divider"},
         ]
 
-        max_blocks = 48
-        clusters_shown = 0
-        clusters_truncated = 0
+        clusters_truncated = max(0, len(agg.clusters) - DIGEST_MAX_CLUSTERS)
+        categories_omitted = 0
+        workloads_omitted = 0
 
-        for cluster in agg.clusters:
-            if len(blocks) >= max_blocks:
+        for cluster in agg.clusters[:DIGEST_MAX_CLUSTERS]:
+            if len(blocks) >= SLACK_BLOCK_LIMIT - 2:
                 clusters_truncated += 1
                 continue
             short_id = cluster.cluster_id[:8] if cluster.cluster_id else "unknown"
@@ -1594,34 +1641,50 @@ class Notifier:
                     ),
                 },
             })
-            clusters_shown += 1
 
+            cats_shown = 0
             for cat in cluster.categories:
-                if len(blocks) >= max_blocks:
+                if cats_shown >= DIGEST_MAX_CATEGORIES_PER_CLUSTER:
+                    categories_omitted += len(cluster.categories) - DIGEST_MAX_CATEGORIES_PER_CLUSTER
+                    break
+                if len(blocks) >= SLACK_BLOCK_LIMIT - 2:
                     break
                 sev_emoji = SEVERITY_EMOJI.get(
                     Severity(cat.severity), SEVERITY_EMOJI[Severity.WARNING]
                 )
-                rows = [[w.workload, str(w.times), w.last_seen] for w in cat.workloads]
+                shown = cat.workloads[:DIGEST_MAX_WORKLOADS_PER_CATEGORY]
+                workloads_omitted += max(0, len(cat.workloads) - len(shown))
+                rows = [[w.workload, str(w.times), w.last_seen] for w in shown]
                 table = self._make_table(["Workload", "Times", "Last seen"], rows)
+                extra_wl = len(cat.workloads) - len(shown)
+                section_text = f"{sev_emoji} *{cat.label}*\n{table}"
+                if extra_wl > 0:
+                    section_text += f"\n_+{extra_wl} more workload(s) in this category_"
+                if len(section_text) > SLACK_TEXT_LIMIT:
+                    section_text = self._truncate_at_line(section_text, SLACK_TEXT_LIMIT)
                 blocks.append({
                     "type": "section",
-                    "text": {
-                        "type": "mrkdwn",
-                        "text": f"{sev_emoji} *{cat.label}*\n{table}",
-                    },
+                    "text": {"type": "mrkdwn", "text": section_text},
                 })
+                cats_shown += 1
 
             blocks.append({"type": "divider"})
 
+        omitted_parts: list[str] = []
         if clusters_truncated:
+            omitted_parts.append(f"{clusters_truncated} cluster(s)")
+        if categories_omitted:
+            omitted_parts.append(f"{categories_omitted} category section(s)")
+        if workloads_omitted:
+            omitted_parts.append(f"{workloads_omitted} workload row(s)")
+        if omitted_parts:
             blocks.append({
                 "type": "context",
                 "elements": [{
                     "type": "mrkdwn",
                     "text": (
-                        f"+{clusters_truncated} more cluster(s) omitted (Slack block limit) — "
-                        f"see {channel_label} for details"
+                        f"_Digest truncated ({', '.join(omitted_parts)}) — "
+                        f"see {channel_label} for full details_"
                     ),
                 }],
             })
@@ -1635,7 +1698,7 @@ class Notifier:
         })
 
         return {
-            "blocks": blocks[:50],
+            "blocks": blocks,
             "text": (
                 f"6-Hour Alert Digest · {agg.cluster_count} cluster(s) · "
                 f"{agg.total_notifications} notification(s) · {date_str}"

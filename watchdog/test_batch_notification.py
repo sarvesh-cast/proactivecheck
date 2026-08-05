@@ -693,6 +693,55 @@ async def test_20_section_split_avoids_broken_links():
 
 
 # ═══════════════════════════════════════════════════════════════════
+# TEST 21: Large digest stays within Slack block limits
+# ═══════════════════════════════════════════════════════════════════
+async def test_21_large_digest_slack_safe():
+    print("\n═══ TEST 21: Large digest within Slack limits ═══")
+    from watchdog.digest_state import DigestAggregation, DigestCategorySection, DigestClusterSection, DigestWorkloadRow
+
+    n, _ = fresh_notifier()
+    clusters = []
+    for c in range(15):
+        workloads = [
+            DigestWorkloadRow(
+                workload=f"ns-{w}/{'workload-name-with-a-long-prefix-' * 3}{w}",
+                times=50 - w,
+                last_seen="08:00 UTC",
+                severity="warning",
+            )
+            for w in range(40)
+        ]
+        cat = DigestCategorySection(
+            category="memory_leak",
+            severity="warning",
+            label="Memory Leaks",
+            workloads=workloads,
+            total_times=sum(w.times for w in workloads),
+        )
+        clusters.append(DigestClusterSection(
+            cluster_id=f"cluster-{c:04d}-aaaa-bbbb-cccc-dddddddddddd",
+            cluster_name=f"prod-{c}",
+            total_notifications=cat.total_times,
+            categories=[cat],
+        ))
+    agg = DigestAggregation(
+        clusters=clusters,
+        total_notifications=sum(c.total_notifications for c in clusters),
+        cluster_count=len(clusters),
+        window_start="02:00 UTC",
+        window_end="08:00 UTC",
+    )
+    msg = n._sanitize_slack_message(n._format_digest_message(agg))
+    blocks = msg.get("blocks", [])
+    check(len(blocks) <= 50, f"Block count {len(blocks)} <= 50")
+    for i, block in enumerate(blocks):
+        if block.get("type") == "section":
+            text = block.get("text", {}).get("text", "")
+            check(len(text) <= 3000, f"Section block {i} len {len(text)} <= 3000")
+    check(any("truncated" in str(b).lower() for b in blocks), "Large digest notes truncation")
+
+
+# ═══════════════════════════════════════════════════════════════════
 # RUNNER
 # ═══════════════════════════════════════════════════════════════════
 async def main():
@@ -716,6 +765,7 @@ async def main():
     await test_18_digest_cadence_and_retry()
     await test_19_console_links_encoded()
     await test_20_section_split_avoids_broken_links()
+    await test_21_large_digest_slack_safe()
 
     print("\n" + "=" * 60)
     print(f"  RESULTS: {PASS_COUNT} passed, {FAIL_COUNT} failed")

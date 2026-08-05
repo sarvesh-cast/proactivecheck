@@ -144,8 +144,8 @@ class LLMConfig:
 
     api_key: str = field(default_factory=lambda: os.getenv("LLM_API_KEY", "") or os.getenv("CASTAI_API_KEY", ""))
     base_url: str = field(default_factory=lambda: os.getenv("LLM_BASE_URL", "https://llm.kimchi.dev/openai/v1"))
-    model: str = field(default_factory=lambda: os.getenv("WATCHDOG_MODEL", "minimax-m2.7"))
-    fallback_model: str = field(default_factory=lambda: os.getenv("WATCHDOG_FALLBACK_MODEL", "minimax-m2.7"))
+    model: str = field(default_factory=lambda: os.getenv("WATCHDOG_MODEL", "minimax-m3"))
+    fallback_model: str = field(default_factory=lambda: os.getenv("WATCHDOG_FALLBACK_MODEL", "minimax-m3"))
     max_tokens: int = 4096
     temperature: float = 0.0  # deterministic for consistency
 

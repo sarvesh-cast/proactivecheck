@@ -25,7 +25,7 @@ data:
 
   # ── LLM ───────────────────────────────────────────────────────
   LLM_BASE_URL: "https://llm.kimchi.dev/openai/v1"
-  WATCHDOG_MODEL: "minimax-m2.7"
+  WATCHDOG_MODEL: "minimax-m3"
 
   # ── Loki (required for MCP log_signals) ───────────────────────
   # Leave empty if not using Loki — MCP path will skip log queries
