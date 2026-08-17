@@ -1,8 +1,9 @@
-"""Global digest ledger for 6-hour customer-channel alert summaries.
+"""Global digest ledger for 6-hour cluster alert summaries.
 
-Tracks alerts actually posted to the customer proactive Slack channel
-(SLACK_WEBHOOK_URL) across all monitored clusters. One shared state file
-is used so a single digest message can aggregate every cluster.
+Tracks alerts actually posted to customer and internal Slack channels
+(SLACK_WEBHOOK_URL and SLACK_INTERNAL_WEBHOOK_URL) across all monitored
+clusters. One shared state file is used so a single digest message can
+aggregate every cluster.
 """
 
 from __future__ import annotations
@@ -81,7 +82,7 @@ CATEGORY_LABELS: dict[str, str] = {
 
 
 class DigestStateManager:
-    """Persisted ledger of customer-channel alert posts for digest summaries."""
+    """Persisted ledger of cluster alert posts for digest summaries."""
 
     def __init__(self, state_file: str) -> None:
         self.state_file = Path(state_file)
@@ -110,14 +111,15 @@ class DigestStateManager:
     def event_count(self) -> int:
         return len(self._state.get("events", []))
 
-    def record_customer_post(
+    def record_alert_post(
         self,
         findings: list[Finding],
         cluster_id: str,
         cluster_name: str,
+        channel: str = "customer",
         posted_at: datetime | None = None,
     ) -> None:
-        """Append one ledger entry per finding posted to the customer channel."""
+        """Append one ledger entry per finding posted to a cluster alert channel."""
         if not findings:
             return
         ts = (posted_at or datetime.now(timezone.utc)).isoformat()
@@ -130,11 +132,28 @@ class DigestStateManager:
                 "cluster_id": cluster_id,
                 "cluster_name": cluster_name or cluster_id[:8],
                 "category": finding.category.value,
+                "channel": channel,
                 "workload": finding.workload,
                 "severity": finding.severity.value,
                 "what": finding.what,
             })
         self.save()
+
+    def record_customer_post(
+        self,
+        findings: list[Finding],
+        cluster_id: str,
+        cluster_name: str,
+        posted_at: datetime | None = None,
+    ) -> None:
+        """Backward-compatible alias for customer-channel digest recording."""
+        self.record_alert_post(
+            findings,
+            cluster_id=cluster_id,
+            cluster_name=cluster_name,
+            channel="customer",
+            posted_at=posted_at,
+        )
 
     def should_post_digest(self, cadence_minutes: int) -> bool:
         """True when at least `cadence_minutes` have elapsed since the last digest."""
@@ -166,12 +185,13 @@ class DigestStateManager:
             or window_end
         )
 
-        # cluster_id -> category -> workload -> {times, last_seen, severity}
+        # cluster_id -> category -> workload -> {times, last_seen, severity, channel}
         nested: dict[str, dict[str, dict[str, dict[str, Any]]]] = defaultdict(
             lambda: defaultdict(lambda: defaultdict(dict))
         )
         cluster_names: dict[str, str] = {}
         cluster_totals: dict[str, int] = defaultdict(int)
+        category_channels: dict[str, dict[str, str]] = defaultdict(dict)
 
         for ev in self._state.get("events", []):
             cid = ev.get("cluster_id", "unknown")
@@ -180,6 +200,8 @@ class DigestStateManager:
             wl = ev.get("workload", "unknown")
             posted_at = ev.get("posted_at", "")
             severity = ev.get("severity", "warning")
+            channel = ev.get("channel", "customer")
+            category_channels[cid][cat] = channel
 
             bucket = nested[cid][cat].setdefault(
                 wl,
@@ -213,10 +235,14 @@ class DigestStateManager:
                         last_seen=_format_ts_short(data["last_seen"]),
                         severity=data["severity"],
                     ))
+                base_label = CATEGORY_LABELS.get(cat, cat.replace("_", " ").title())
+                channel = category_channels[cid].get(cat, "customer")
+                if channel == "internal":
+                    base_label = f"{base_label} (CAST AI Monitor)"
                 cat_sections.append(DigestCategorySection(
                     category=cat,
                     severity=dominant_sev,
-                    label=CATEGORY_LABELS.get(cat, cat.replace("_", " ").title()),
+                    label=base_label,
                     workloads=rows,
                     total_times=cat_total,
                 ))

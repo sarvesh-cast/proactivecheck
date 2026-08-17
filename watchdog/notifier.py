@@ -10,6 +10,7 @@ posting at 08:00 UTC, and message truncation for Slack's limits.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
@@ -23,7 +24,13 @@ from .config import (
     DISABLED_CATEGORIES,
     WatchdogConfig,
 )
-from .digest_state import DigestAggregation, DigestStateManager
+from .digest_state import (
+    DigestAggregation,
+    DigestCategorySection,
+    DigestClusterSection,
+    DigestStateManager,
+    DigestWorkloadRow,
+)
 from .models import (
     DedupKey,
     EvaluationResult,
@@ -42,10 +49,13 @@ CONSOLE_BASE = "https://console.cast.ai/external-clusters"
 SLACK_TEXT_LIMIT = 2900
 SLACK_BLOCK_LIMIT = 50
 SLACK_HEADER_TEXT_LIMIT = 150
-# Digest-specific caps — keep each section block under Slack's 3000-char limit
-DIGEST_MAX_CLUSTERS = 12
-DIGEST_MAX_CATEGORIES_PER_CLUSTER = 5
-DIGEST_MAX_WORKLOADS_PER_CATEGORY = 8
+# Digest multi-message packing — stay under Slack's 50-block limit per webhook POST
+DIGEST_BLOCKS_BUDGET = 46
+DIGEST_FIRST_PART_OVERHEAD = 3   # header, summary, divider
+DIGEST_CONT_PART_OVERHEAD = 2    # part header, divider
+DIGEST_FOOTER_BLOCKS = 1
+DIGEST_POST_INTERVAL_SEC = 1.1   # ~1 msg/sec Slack webhook rate limit
+DIGEST_POST_MAX_RETRIES = 3
 
 # Verdict → emoji mapping
 VERDICT_EMOJI = {
@@ -326,7 +336,7 @@ class Notifier:
             for key in self._dedup_keys.get(group_key, []):
                 self.state.record_notification(key)
             self.state.record_group_flush(group_key)
-            self._record_digest_if_customer_webhook(findings, webhook_url)
+            self._record_digest_post(findings, route)
             self._reset_group(group_key)
             return
 
@@ -335,7 +345,7 @@ class Notifier:
             for key in self._dedup_keys.get(group_key, []):
                 self.state.record_notification(key)
             self.state.record_group_flush(group_key)
-            self._record_digest_if_customer_webhook(findings, webhook_url)
+            self._record_digest_post(findings, route)
             self._reset_group(group_key)
             logger.info("Flush: group %s posted successfully, buffer cleared", group_key)
         else:
@@ -1513,25 +1523,24 @@ class Notifier:
         # Sort by count descending so worst offenders show first
         return dict(sorted(groups.items(), key=lambda kv: len(kv[1]), reverse=True))
 
-    def _is_customer_proactive_webhook(self, webhook_url: str | None) -> bool:
-        """True when the post landed on the customer proactive channel webhook."""
-        return bool(self.webhook_url) and webhook_url == self.webhook_url
-
-    def _record_digest_if_customer_webhook(
+    def _record_digest_post(
         self,
         findings: list[Finding],
-        webhook_url: str | None,
+        route: AlertRoute,
     ) -> None:
-        """Append successfully posted customer-channel findings to the digest ledger."""
-        if not self.digest_state or not self._is_customer_proactive_webhook(webhook_url):
+        """Append successfully posted cluster findings to the digest ledger."""
+        if not self.digest_state:
+            return
+        if route.channel not in (AlertChannel.CUSTOMER, AlertChannel.INTERNAL):
             return
         actionable = [f for f in findings if f.severity != Severity.INFO]
         if not actionable:
             return
-        self.digest_state.record_customer_post(
+        self.digest_state.record_alert_post(
             actionable,
             cluster_id=self.config.cluster.cluster_id,
             cluster_name=self.config.cluster.cluster_name,
+            channel=route.channel.value,
         )
 
     async def post_customer_digest(
@@ -1540,6 +1549,10 @@ class Notifier:
         dry_run: bool = False,
     ) -> bool:
         """Post the 6-hour digest to SLACK_DIGEST_WEBHOOK_URL if due.
+
+        Large digests are split across multiple webhook messages so each part
+        stays within Slack block and section size limits. The ledger is cleared
+        only after every part posts successfully.
 
         Returns True if a digest was posted (or dry-run logged), False if skipped.
         """
@@ -1551,62 +1564,113 @@ class Notifier:
             return False
 
         agg = digest_state.aggregate_for_digest()
-        message = self._sanitize_slack_message(self._format_digest_message(agg))
+        messages = [
+            self._sanitize_slack_message(m)
+            for m in self._format_digest_messages(agg)
+        ]
 
         if dry_run:
-            logger.info("[DRY RUN] Would post customer digest:\n%s", json.dumps(message, indent=2))
+            for i, message in enumerate(messages, 1):
+                logger.info(
+                    "[DRY RUN] Would post customer digest part %d/%d:\n%s",
+                    i, len(messages), json.dumps(message, indent=2),
+                )
             digest_state.record_digest_posted()
             return True
 
-        posted = await self._post_to_slack(message, webhook_url=digest_url)
-        if posted:
-            digest_state.record_digest_posted()
-            logger.info(
-                "Customer digest posted (%d cluster(s), %d notification(s))",
-                agg.cluster_count,
-                agg.total_notifications,
-            )
-            return True
+        for i, message in enumerate(messages):
+            if i > 0:
+                await asyncio.sleep(DIGEST_POST_INTERVAL_SEC)
+            posted = await self._post_to_slack_digest_part(message, digest_url)
+            if not posted:
+                logger.warning(
+                    "Customer digest part %d/%d failed — %d event(s) preserved for retry",
+                    i + 1, len(messages), digest_state.event_count,
+                )
+                return False
 
-        logger.warning(
-            "Customer digest post failed — %d event(s) preserved for retry",
-            digest_state.event_count,
+        digest_state.record_digest_posted()
+        logger.info(
+            "Customer digest posted in %d part(s) (%d cluster(s), %d notification(s))",
+            len(messages), agg.cluster_count, agg.total_notifications,
         )
-        return False
+        return True
+
+    def _format_digest_messages(self, agg: DigestAggregation) -> list[dict]:
+        """Build one or more digest Slack messages (split when block budget exceeded)."""
+        if agg.total_notifications == 0:
+            return [self._format_digest_all_clear(agg)]
+
+        content_blocks = self._build_digest_content_blocks(agg)
+        raw_parts = self._pack_digest_content_parts(content_blocks)
+        total = len(raw_parts)
+        date_str = datetime.now(timezone.utc).strftime("%b %d, %Y")
+        messages: list[dict] = []
+
+        for part_num, part_blocks in enumerate(raw_parts, 1):
+            blocks: list[dict] = []
+            if part_num == 1:
+                blocks.extend(self._digest_intro_blocks(agg, part_num, total))
+            else:
+                blocks.extend(self._digest_continuation_blocks(agg, part_num, total))
+            blocks.extend(part_blocks)
+            if part_num == total:
+                blocks.append(self._digest_footer_block())
+
+            part_label = f" ({part_num}/{total})" if total > 1 else ""
+            messages.append({
+                "blocks": blocks,
+                "text": (
+                    f"6-Hour Alert Digest{part_label} · {agg.cluster_count} cluster(s) · "
+                    f"{agg.total_notifications} notification(s) · {date_str}"
+                ),
+            })
+        return messages
 
     def _format_digest_message(self, agg: DigestAggregation) -> dict:
-        """Build a cluster-first digest Slack message."""
-        channel_label = self.config.slack.channel or "#cs-gripsecurity-proactive-alert"
+        """Return the first digest message (backward-compatible helper for tests)."""
+        return self._format_digest_messages(agg)[0]
+
+    def _format_digest_all_clear(self, agg: DigestAggregation) -> dict:
+        """Single-message digest when nothing fired in the window."""
         window = f"{agg.window_start} – {agg.window_end}"
         date_str = datetime.now(timezone.utc).strftime("%b %d, %Y")
-
-        if agg.total_notifications == 0:
-            blocks = [
-                {
-                    "type": "header",
-                    "text": {"type": "plain_text", "text": "✅ 6-Hour Alert Digest"},
-                },
-                {
-                    "type": "section",
-                    "text": {
-                        "type": "mrkdwn",
-                        "text": (
-                            f"*Window:* {window} · {date_str}\n\n"
-                            f"All clear — no alerts were sent to {channel_label} "
-                            f"in the last 6 hours."
-                        ),
-                    },
-                },
-            ]
-            return {
-                "blocks": blocks,
-                "text": f"6-Hour Alert Digest · All clear · {date_str}",
-            }
-
-        blocks: list[dict] = [
+        blocks = [
             {
                 "type": "header",
-                "text": {"type": "plain_text", "text": "📋 6-Hour Alert Digest"},
+                "text": {"type": "plain_text", "text": "✅ 6-Hour Alert Digest"},
+            },
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"*Window:* {window} · {date_str}\n\n"
+                        f"All clear — no cluster alerts were triggered "
+                        f"in the last 6 hours."
+                    ),
+                },
+            },
+        ]
+        return {
+            "blocks": blocks,
+            "text": f"6-Hour Alert Digest · All clear · {date_str}",
+        }
+
+    def _digest_intro_blocks(
+        self, agg: DigestAggregation, part: int, total: int,
+    ) -> list[dict]:
+        window = f"{agg.window_start} – {agg.window_end}"
+        date_str = datetime.now(timezone.utc).strftime("%b %d, %Y")
+        title = (
+            "📋 6-Hour Alert Digest"
+            if total == 1
+            else f"📋 6-Hour Alert Digest ({part}/{total})"
+        )
+        return [
+            {
+                "type": "header",
+                "text": {"type": "plain_text", "text": title[:SLACK_HEADER_TEXT_LIMIT]},
             },
             {
                 "type": "section",
@@ -1615,95 +1679,229 @@ class Notifier:
                     "text": (
                         f"*Window:* {window} · {date_str}\n"
                         f"*Summary:* {agg.cluster_count} cluster(s) · "
-                        f"{agg.total_notifications} notification(s) sent to {channel_label}"
+                        f"{agg.total_notifications} alert(s) triggered "
+                        f"(customer + CAST AI Monitor)"
                     ),
                 },
             },
             {"type": "divider"},
         ]
 
-        clusters_truncated = max(0, len(agg.clusters) - DIGEST_MAX_CLUSTERS)
-        categories_omitted = 0
-        workloads_omitted = 0
-
-        for cluster in agg.clusters[:DIGEST_MAX_CLUSTERS]:
-            if len(blocks) >= SLACK_BLOCK_LIMIT - 2:
-                clusters_truncated += 1
-                continue
-            short_id = cluster.cluster_id[:8] if cluster.cluster_id else "unknown"
-            blocks.append({
+    def _digest_continuation_blocks(
+        self, agg: DigestAggregation, part: int, total: int,
+    ) -> list[dict]:
+        return [
+            {
+                "type": "header",
+                "text": {
+                    "type": "plain_text",
+                    "text": f"📋 6-Hour Alert Digest ({part}/{total})"[:SLACK_HEADER_TEXT_LIMIT],
+                },
+            },
+            {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": (
-                        f"🖥 *Cluster:* {cluster.cluster_name} (`{short_id}`) · "
-                        f"{cluster.total_notifications} notification(s)"
-                    ),
+                    "text": f"_Continued — part {part} of {total}_",
                 },
-            })
+            },
+            {"type": "divider"},
+        ]
 
-            cats_shown = 0
-            for cat in cluster.categories:
-                if cats_shown >= DIGEST_MAX_CATEGORIES_PER_CLUSTER:
-                    categories_omitted += len(cluster.categories) - DIGEST_MAX_CATEGORIES_PER_CLUSTER
-                    break
-                if len(blocks) >= SLACK_BLOCK_LIMIT - 2:
-                    break
-                sev_emoji = SEVERITY_EMOJI.get(
-                    Severity(cat.severity), SEVERITY_EMOJI[Severity.WARNING]
-                )
-                shown = cat.workloads[:DIGEST_MAX_WORKLOADS_PER_CATEGORY]
-                workloads_omitted += max(0, len(cat.workloads) - len(shown))
-                rows = [[w.workload, str(w.times), w.last_seen] for w in shown]
-                table = self._make_table(["Workload", "Times", "Last seen"], rows)
-                extra_wl = len(cat.workloads) - len(shown)
-                section_text = f"{sev_emoji} *{cat.label}*\n{table}"
-                if extra_wl > 0:
-                    section_text += f"\n_+{extra_wl} more workload(s) in this category_"
-                if len(section_text) > SLACK_TEXT_LIMIT:
-                    section_text = self._truncate_at_line(section_text, SLACK_TEXT_LIMIT)
-                blocks.append({
-                    "type": "section",
-                    "text": {"type": "mrkdwn", "text": section_text},
-                })
-                cats_shown += 1
-
-            blocks.append({"type": "divider"})
-
-        omitted_parts: list[str] = []
-        if clusters_truncated:
-            omitted_parts.append(f"{clusters_truncated} cluster(s)")
-        if categories_omitted:
-            omitted_parts.append(f"{categories_omitted} category section(s)")
-        if workloads_omitted:
-            omitted_parts.append(f"{workloads_omitted} workload row(s)")
-        if omitted_parts:
-            blocks.append({
-                "type": "context",
-                "elements": [{
-                    "type": "mrkdwn",
-                    "text": (
-                        f"_Digest truncated ({', '.join(omitted_parts)}) — "
-                        f"see {channel_label} for full details_"
-                    ),
-                }],
-            })
-
-        blocks.append({
+    @staticmethod
+    def _digest_footer_block() -> dict:
+        return {
             "type": "context",
             "elements": [{
                 "type": "mrkdwn",
-                "text": "Source: alerts actually posted to the proactive channel. Real-time alerts continue unchanged.",
+                "text": (
+                    "Source: alerts actually posted during this window "
+                    "(customer proactive + CAST AI Monitor). "
+                    "Real-time alerts continue unchanged."
+                ),
             }],
-        })
-
-        return {
-            "blocks": blocks,
-            "text": (
-                f"6-Hour Alert Digest · {agg.cluster_count} cluster(s) · "
-                f"{agg.total_notifications} notification(s) · {date_str}"
-            ),
         }
+
+    def _build_digest_content_blocks(
+        self, agg: DigestAggregation,
+    ) -> list[tuple[str, str, int, str, dict]]:
+        """Flatten digest body into packable items."""
+        items: list[tuple[str, str, int, str, dict]] = []
+        for cluster in agg.clusters:
+            cid = cluster.cluster_id or "unknown"
+            cname = cluster.cluster_name or cid[:8]
+            total = cluster.total_notifications
+            items.append((
+                cid, cname, total, "cluster_header",
+                self._digest_cluster_header_block(cluster),
+            ))
+            for cat in cluster.categories:
+                for block in self._digest_category_blocks(cat):
+                    items.append((cid, cname, total, "category", block))
+            items.append((cid, cname, total, "divider", {"type": "divider"}))
+        return items
+
+    def _digest_cluster_header_block(
+        self, cluster: DigestClusterSection, *, continued: bool = False,
+    ) -> dict:
+        short_id = cluster.cluster_id[:8] if cluster.cluster_id else "unknown"
+        suffix = " _(continued)_" if continued else ""
+        return {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": (
+                    f"🖥 *Cluster:* {cluster.cluster_name} (`{short_id}`){suffix} · "
+                    f"{cluster.total_notifications} notification(s)"
+                ),
+            },
+        }
+
+    def _digest_category_blocks(self, cat: DigestCategorySection) -> list[dict]:
+        """One or more section blocks for a category; splits wide tables by char budget."""
+        sev_emoji = SEVERITY_EMOJI.get(
+            Severity(cat.severity), SEVERITY_EMOJI[Severity.WARNING],
+        )
+        if not cat.workloads:
+            return [{
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": f"{sev_emoji} *{cat.label}*\n_(no workloads)_",
+                },
+            }]
+
+        blocks: list[dict] = []
+        row_chunks = self._chunk_digest_workload_rows(cat.workloads, cat.label, sev_emoji)
+        for idx, rows in enumerate(row_chunks):
+            label = cat.label if idx == 0 else f"{cat.label} (continued)"
+            table = self._make_table(
+                ["Workload", "Times", "Last seen"],
+                [[w.workload, str(w.times), w.last_seen] for w in rows],
+            )
+            section_text = f"{sev_emoji} *{label}*\n{table}"
+            blocks.append({
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": section_text},
+            })
+        return blocks
+
+    def _chunk_digest_workload_rows(
+        self,
+        workloads: list[DigestWorkloadRow],
+        label: str,
+        sev_emoji: str,
+    ) -> list[list[DigestWorkloadRow]]:
+        """Split workload rows so each table section stays under SLACK_TEXT_LIMIT."""
+        chunks: list[list[DigestWorkloadRow]] = []
+        current: list[DigestWorkloadRow] = []
+
+        for workload in workloads:
+            trial = current + [workload]
+            table = self._make_table(
+                ["Workload", "Times", "Last seen"],
+                [[w.workload, str(w.times), w.last_seen] for w in trial],
+            )
+            section_text = f"{sev_emoji} *{label}*\n{table}"
+            if len(section_text) > SLACK_TEXT_LIMIT and current:
+                chunks.append(current)
+                current = [workload]
+            else:
+                current = trial
+
+        if current:
+            chunks.append(current)
+        return chunks
+
+    def _pack_digest_content_parts(
+        self, items: list[tuple[str, str, int, str, dict]],
+    ) -> list[list[dict]]:
+        """Pack flattened digest items into block lists, one list per webhook message."""
+        if not items:
+            return [[]]
+
+        parts: list[list[dict]] = []
+        current: list[dict] = []
+        budget = self._digest_part_content_budget(is_first_part=True)
+        active_cluster: tuple[str, str, int] | None = None
+
+        def start_new_part() -> None:
+            nonlocal current, budget, active_cluster
+            if current:
+                parts.append(current)
+            current = []
+            budget = self._digest_part_content_budget(is_first_part=len(parts) > 0)
+            active_cluster = None
+
+        def append_block(block: dict) -> None:
+            nonlocal budget
+            if budget <= 0 and current:
+                start_new_part()
+            current.append(block)
+            budget -= 1
+
+        def append_continued_cluster_header(cid: str, cname: str, total: int) -> None:
+            stub = DigestClusterSection(
+                cluster_id=cid,
+                cluster_name=cname,
+                total_notifications=total,
+                categories=[],
+            )
+            append_block(self._digest_cluster_header_block(stub, continued=True))
+
+        for cid, cname, total, kind, block in items:
+            if kind == "cluster_header":
+                active_cluster = (cid, cname, total)
+                append_block(block)
+            elif kind == "category":
+                if active_cluster != (cid, cname, total):
+                    append_continued_cluster_header(cid, cname, total)
+                    active_cluster = (cid, cname, total)
+                append_block(block)
+            else:
+                append_block(block)
+                active_cluster = None
+
+        if current:
+            parts.append(current)
+        return parts or [[]]
+
+    @staticmethod
+    def _digest_part_content_budget(*, is_first_part: bool) -> int:
+        overhead = (
+            DIGEST_FIRST_PART_OVERHEAD if is_first_part else DIGEST_CONT_PART_OVERHEAD
+        )
+        return DIGEST_BLOCKS_BUDGET - overhead - DIGEST_FOOTER_BLOCKS
+
+    async def _post_to_slack_digest_part(
+        self, message: dict, webhook_url: str,
+    ) -> bool:
+        """POST one digest part with 429 retry (Slack ~1 msg/sec webhook limit)."""
+        for attempt in range(DIGEST_POST_MAX_RETRIES):
+            try:
+                async with httpx.AsyncClient(timeout=10) as client:
+                    resp = await client.post(webhook_url, json=message)
+                    if resp.status_code == 200:
+                        return True
+                    if resp.status_code == 429:
+                        retry_after = float(resp.headers.get("Retry-After", "1"))
+                        logger.warning(
+                            "Digest webhook rate-limited (429), retry in %.1fs (attempt %d/%d)",
+                            retry_after, attempt + 1, DIGEST_POST_MAX_RETRIES,
+                        )
+                        await asyncio.sleep(retry_after)
+                        continue
+                    logger.error(
+                        "Digest webhook returned %d: %s",
+                        resp.status_code, resp.text[:200],
+                    )
+                    return False
+            except httpx.TimeoutException:
+                logger.error("Digest webhook timed out (attempt %d/%d)", attempt + 1, DIGEST_POST_MAX_RETRIES)
+            except Exception as e:
+                logger.error("Digest webhook failed: %s", e)
+                return False
+        return False
 
     async def _post_to_slack(self, message: dict, webhook_url: str | None = None) -> bool:
         """POST message to a Slack webhook with error handling.

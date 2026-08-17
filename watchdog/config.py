@@ -176,9 +176,9 @@ class SlackConfig:
     internal_channel: str = field(default_factory=lambda: os.getenv("SLACK_INTERNAL_CHANNEL", "#cs-gripsecurity-internal-alerts"))
     dedup_window_minutes: int = field(default_factory=lambda: int(os.getenv("SLACK_DEDUP_MINUTES", "30")))
     daily_summary_hour_utc: int = field(default_factory=lambda: int(os.getenv("SLACK_DAILY_SUMMARY_HOUR_UTC", "8")))
-    # 6-hour digest channel — consolidated summary of alerts posted to the
-    # customer proactive channel (SLACK_WEBHOOK_URL). Separate from real-time
-    # alerts; does not replace them.
+    # 6-hour digest channel — consolidated summary of alerts posted to customer
+    # and internal cluster channels. Separate from real-time alerts; does not
+    # replace them.
     digest_webhook_url: str = field(default_factory=lambda: os.getenv("SLACK_DIGEST_WEBHOOK_URL", ""))
     digest_channel: str = field(default_factory=lambda: os.getenv("SLACK_DIGEST_CHANNEL", ""))
     customer_digest_cadence_minutes: int = field(

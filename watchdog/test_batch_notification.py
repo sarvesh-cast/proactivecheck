@@ -83,13 +83,14 @@ def make_finding(
     category=FindingCategory.OOMKILL,
     workload="ns/wl-A",
     what="Test finding",
+    evidence: str | None = None,
 ) -> Finding:
     return Finding(
         severity=severity,
         category=category,
         workload=workload,
         what=what,
-        evidence=json.dumps({"test": True, "workload": workload}),
+        evidence=evidence or json.dumps({"test": True, "workload": workload}),
         suggested_action="Investigate",
     )
 
@@ -492,10 +493,10 @@ async def test_14_slack_block_limits():
 
 
 # ═══════════════════════════════════════════════════════════════════
-# TEST 15: Customer flush records digest events; internal does not
+# TEST 15: Customer and internal flushes record digest events
 # ═══════════════════════════════════════════════════════════════════
-async def test_15_digest_records_customer_only():
-    print("\n═══ TEST 15: Digest records customer-channel posts only ═══")
+async def test_15_digest_records_customer_and_internal():
+    print("\n═══ TEST 15: Digest records customer + internal channel posts ═══")
     ds = fresh_digest_state()
     n, state = fresh_notifier(digest_state=ds)
 
@@ -507,6 +508,7 @@ async def test_15_digest_records_customer_only():
     ])
     await n.process(r, dry_run=False)
     check(ds.event_count == 1, f"Customer flush recorded 1 digest event (got {ds.event_count})")
+    check(ds._state["events"][0].get("channel") == "customer", "Customer event tagged with channel=customer")
 
     ds2 = fresh_digest_state()
     n2, _ = fresh_notifier(digest_state=ds2)
@@ -515,7 +517,8 @@ async def test_15_digest_records_customer_only():
         make_finding(Severity.CRITICAL, FindingCategory.AGENT, "castai-agent/castai-agent"),
     ])
     await n2.process(r2, dry_run=False)
-    check(ds2.event_count == 0, f"Internal flush not recorded in digest (got {ds2.event_count})")
+    check(ds2.event_count == 1, f"Internal flush recorded in digest (got {ds2.event_count})")
+    check(ds2._state["events"][0].get("channel") == "internal", "Internal event tagged with channel=internal")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -565,6 +568,36 @@ async def test_17_digest_times_within_cluster():
 
 
 # ═══════════════════════════════════════════════════════════════════
+# TEST 17b: Internal categories labeled in digest aggregation
+# ═══════════════════════════════════════════════════════════════════
+async def test_17b_digest_internal_category_label():
+    print("\n═══ TEST 17b: Internal categories labeled (CAST AI Monitor) ═══")
+    ds = fresh_digest_state()
+    ds.record_alert_post(
+        [make_finding(Severity.WARNING, FindingCategory.OOMKILL, "ns/app")],
+        cluster_id="cluster-aaaa-1111",
+        cluster_name="prod-east",
+        channel="internal",
+    )
+    ds.record_alert_post(
+        [make_finding(Severity.CRITICAL, FindingCategory.UNSCHEDULABLE, "ns/app")],
+        cluster_id="cluster-aaaa-1111",
+        cluster_name="prod-east",
+        channel="customer",
+    )
+    agg = ds.aggregate_for_digest()
+    labels = {cat.label for cat in agg.clusters[0].categories}
+    check(
+        any("OOMKill" in lbl and "CAST AI Monitor" in lbl for lbl in labels),
+        f"Internal category labeled (got {labels})",
+    )
+    check(
+        any(lbl == "Unschedulable Pods" for lbl in labels),
+        f"Customer category unlabeled (got {labels})",
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════
 # TEST 18: Digest cadence, all-clear, and failed post retry
 # ═══════════════════════════════════════════════════════════════════
 async def test_18_digest_cadence_and_retry():
@@ -582,10 +615,12 @@ async def test_18_digest_cadence_and_retry():
     ds.save()
 
     posted = []
-    n._post_to_slack = AsyncMock(side_effect=lambda msg, webhook_url=None: posted.append(msg) or True)
+    n._post_to_slack_digest_part = AsyncMock(
+        side_effect=lambda msg, url: posted.append(msg) or True,
+    )
     result = await n.post_customer_digest(ds, dry_run=False)
     check(result, "Digest posted when due")
-    check(len(posted) == 1, "One digest Slack post")
+    check(len(posted) == 1, "One digest Slack post for all-clear window")
     check("All clear" in posted[0].get("text", "") or any(
         "All clear" in str(b) for b in posted[0].get("blocks", [])
     ), "Empty window produces all-clear message")
@@ -599,7 +634,7 @@ async def test_18_digest_cadence_and_retry():
     )
     ds._state["last_digest_posted_at"] = "2020-01-01T00:00:00+00:00"
     ds.save()
-    n._post_to_slack = AsyncMock(return_value=False)
+    n._post_to_slack_digest_part = AsyncMock(return_value=False)
     await n.post_customer_digest(ds, dry_run=False)
     check(ds.event_count == 1, "Failed digest preserves ledger events")
 
@@ -696,7 +731,7 @@ async def test_20_section_split_avoids_broken_links():
 # TEST 21: Large digest stays within Slack block limits
 # ═══════════════════════════════════════════════════════════════════
 async def test_21_large_digest_slack_safe():
-    print("\n═══ TEST 21: Large digest within Slack limits ═══")
+    print("\n═══ TEST 21: Large digest split across Slack-safe parts ═══")
     from watchdog.digest_state import DigestAggregation, DigestCategorySection, DigestClusterSection, DigestWorkloadRow
 
     n, _ = fresh_notifier()
@@ -731,14 +766,86 @@ async def test_21_large_digest_slack_safe():
         window_start="02:00 UTC",
         window_end="08:00 UTC",
     )
-    msg = n._sanitize_slack_message(n._format_digest_message(agg))
-    blocks = msg.get("blocks", [])
-    check(len(blocks) <= 50, f"Block count {len(blocks)} <= 50")
-    for i, block in enumerate(blocks):
-        if block.get("type") == "section":
-            text = block.get("text", {}).get("text", "")
-            check(len(text) <= 3000, f"Section block {i} len {len(text)} <= 3000")
-    check(any("truncated" in str(b).lower() for b in blocks), "Large digest notes truncation")
+    messages = [n._sanitize_slack_message(m) for m in n._format_digest_messages(agg)]
+    check(len(messages) > 1, f"Large digest split into multiple parts (got {len(messages)})")
+    total_section_blocks = 0
+    for part_num, msg in enumerate(messages, 1):
+        blocks = msg.get("blocks", [])
+        check(len(blocks) <= 50, f"Part {part_num} block count {len(blocks)} <= 50")
+        for i, block in enumerate(blocks):
+            if block.get("type") == "section":
+                text = block.get("text", {}).get("text", "")
+                check(len(text) <= 3000, f"Part {part_num} section block {i} len {len(text)} <= 3000")
+                total_section_blocks += 1
+        joined = str(blocks).lower()
+        check("truncated" not in joined or "continued" in joined,
+              f"Part {part_num} has no digest-truncation footer")
+    check(total_section_blocks >= 15, "All cluster sections represented across parts")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# TEST 22: Multi-part digest posts sequentially
+# ═══════════════════════════════════════════════════════════════════
+async def test_22_digest_multi_part_post():
+    print("\n═══ TEST 22: Multi-part digest posts each webhook part ═══")
+    from watchdog.digest_state import DigestAggregation, DigestCategorySection, DigestClusterSection, DigestWorkloadRow
+
+    ds = fresh_digest_state()
+    os.environ["SLACK_DIGEST_WEBHOOK_URL"] = "https://hooks.slack.com/digest-test"
+    n, _ = fresh_notifier(digest_state=ds)
+
+    clusters = []
+    for c in range(15):
+        workloads = [
+            DigestWorkloadRow(
+                workload=f"ns-{c}/workload-{w}",
+                times=2,
+                last_seen="08:00 UTC",
+                severity="warning",
+            )
+            for w in range(25)
+        ]
+        cat = DigestCategorySection(
+            category="memory_leak",
+            severity="warning",
+            label="Memory Leaks",
+            workloads=workloads,
+            total_times=sum(w.times for w in workloads),
+        )
+        clusters.append(DigestClusterSection(
+            cluster_id=f"cluster-{c:04d}-aaaa-bbbb-cccc-dddddddddddd",
+            cluster_name=f"prod-{c}",
+            total_notifications=cat.total_times,
+            categories=[cat],
+        ))
+    large_agg = DigestAggregation(
+        clusters=clusters,
+        total_notifications=sum(c.total_notifications for c in clusters),
+        cluster_count=len(clusters),
+        window_start="02:00 UTC",
+        window_end="08:00 UTC",
+    )
+    messages = n._format_digest_messages(large_agg)
+    check(len(messages) >= 2, f"Large digest split into >=2 parts (got {len(messages)})")
+
+    ds._state["digest_anchor_at"] = "2020-01-01T00:00:00+00:00"
+    ds._state["last_digest_posted_at"] = "2020-01-01T00:00:00+00:00"
+    ds.record_customer_post(
+        [make_finding(Severity.WARNING, FindingCategory.MEMORY_LEAK, "ns/x")],
+        cluster_id="cluster-0000-aaaa-bbbb-cccc-dddddddddddd",
+        cluster_name="prod-0",
+    )
+    ds.save()
+
+    posted = []
+    n._post_to_slack_digest_part = AsyncMock(
+        side_effect=lambda msg, url: posted.append(msg) or True,
+    )
+    n._format_digest_messages = lambda _agg: messages
+    result = await n.post_customer_digest(ds, dry_run=False)
+    check(result, "Multi-part digest completed")
+    check(len(posted) == len(messages), f"Posted {len(messages)} part(s) (got {len(posted)})")
+    check(ds.event_count == 0, "Ledger cleared after all parts succeed")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -759,13 +866,15 @@ async def main():
     await test_12_multi_cluster_isolation()
     await test_13_verdict_escalation_per_group()
     await test_14_slack_block_limits()
-    await test_15_digest_records_customer_only()
+    await test_15_digest_records_customer_and_internal()
     await test_16_digest_cross_cluster_sections()
     await test_17_digest_times_within_cluster()
+    await test_17b_digest_internal_category_label()
     await test_18_digest_cadence_and_retry()
     await test_19_console_links_encoded()
     await test_20_section_split_avoids_broken_links()
     await test_21_large_digest_slack_safe()
+    await test_22_digest_multi_part_post()
 
     print("\n" + "=" * 60)
     print(f"  RESULTS: {PASS_COUNT} passed, {FAIL_COUNT} failed")
